@@ -1,43 +1,45 @@
-module reg_file(
-    input logic clk,
-    input logic reset,
-    input logic RegWrite,
-    input logic [4:0] rs1_addr,
-    input logic [4:0] rs2_addr,
-    input logic [4:0] rd_addr,
-    input logic [31:0] write_data,
-    output logic [31:0] rs1_data,
-    output logic [31:0] rs2_data
+// 32 x 32-bit register file, 2 combinational read ports, 1 synchronous write port.
+// x0 is hardwired to zero.
+//
+// "Half-cycle WB": a read of the register being written this cycle returns the
+// write data (write-through bypass), so WB -> ID needs no stall. This is a
+// combinational bypass mux, not a negedge write.
+module reg_file (
+    input  logic        clk_i,
+    input  logic        rst_i,
+
+    input  logic        reg_write_i,
+    input  logic [4:0]  rs1_addr_i,
+    input  logic [4:0]  rs2_addr_i,
+    input  logic [4:0]  rd_addr_i,
+    input  logic [31:0] rd_wdata_i,
+
+    output logic [31:0] rs1_data_o,
+    output logic [31:0] rs2_data_o
 );
 
-    logic [31:0] registers [0:31];
-    
-    always_ff @(posedge clk) begin
-        if (reset) begin
+    logic [31:0] regs_r [0:31];
+    logic        wr_en_w;
+
+    assign wr_en_w = reg_write_i && (rd_addr_i != 5'd0);
+
+    always_ff @(posedge clk_i) begin
+        if (rst_i) begin
             for (int i = 0; i < 32; i++) begin
-                registers[i] <= 32'h00000000;
+                regs_r[i] <= 32'h00000000;
             end
-        end
-        else if (RegWrite && rd_addr != 5'd0) begin // if RegWrite is high and rd is not x0, set rd to write_data
-            registers[rd_addr] <= write_data;
+        end else if (wr_en_w) begin
+            regs_r[rd_addr_i] <= rd_wdata_i;
         end
     end
-    
+
     always_comb begin
-        if ((rs1_addr == rd_addr) && (RegWrite && rd_addr != 5'd0)) begin   // half-cycle WB bypass (comment these lines for non-half-cycle-WB version)
-            rs1_data = write_data;
-        end else begin
-            rs1_data = registers[rs1_addr];
-        end
-        
-        if ((rs2_addr == rd_addr) && (RegWrite && rd_addr != 5'd0)) begin
-            rs2_data = write_data;
-        end else begin
-            rs2_data = registers[rs2_addr];
-        end
-        
-        // rs1_data = registers[rs1_addr];  // uncomment these lines for non-half-cycle-WB version
-        // rs2_data = registers[rs2_addr];
+        // half-cycle WB bypass (replace with the two commented lines below for the non-half-cycle-WB version)
+        rs1_data_o = (wr_en_w && (rs1_addr_i == rd_addr_i)) ? rd_wdata_i : regs_r[rs1_addr_i];
+        rs2_data_o = (wr_en_w && (rs2_addr_i == rd_addr_i)) ? rd_wdata_i : regs_r[rs2_addr_i];
+
+        // rs1_data_o = regs_r[rs1_addr_i];
+        // rs2_data_o = regs_r[rs2_addr_i];
     end
 
 endmodule

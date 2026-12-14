@@ -1,29 +1,30 @@
-module wb_stage(  
-    input logic [31:0] alu_result,
-    input logic [31:0] read_data,
-    input logic [31:0] pc_plus_4,
-    
-    // control signals
-    input logic MemtoReg,
-    input logic JumpWrite,
-    
-    output logic [31:0] write_data
+// WB: select register file write data.
+module wb_stage (
+    input  logic [31:0] alu_result_i,
+    input  logic [31:0] read_data_i,
+    input  logic [31:0] pc_plus_4_i,
+
+    // control
+    input  logic        mem_to_reg_i,
+    input  logic        jump_write_i,
+
+    output logic [31:0] rd_wdata_o
 );
 
-    logic [31:0] mem_or_res;    // result of MemtoReg mux (either alu_result or read_data)
+    logic [31:0] mem_or_alu_w;      // mem_to_reg mux output
 
-    mux32 MemtoReg_mux (
-        .A(alu_result),
-        .B(read_data),
-        .sel(MemtoReg),
-        .result(mem_or_res)
+    mux32 u_mem_to_reg_mux (
+        .a_i   (alu_result_i),
+        .b_i   (read_data_i),
+        .sel_i (mem_to_reg_i),
+        .y_o   (mem_or_alu_w)
     );
-    
-    mux32 JumpWrite_mux (
-        .A(mem_or_res),
-        .B(pc_plus_4),
-        .sel(JumpWrite),
-        .result(write_data)
+
+    mux32 u_jump_write_mux (
+        .a_i   (mem_or_alu_w),
+        .b_i   (pc_plus_4_i),
+        .sel_i (jump_write_i),
+        .y_o   (rd_wdata_o)
     );
 
 endmodule

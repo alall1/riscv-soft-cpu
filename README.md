@@ -25,9 +25,9 @@ This project was developed to deepen my understanding of computer architecture, 
   * `ebreak` for simulation halt/debug
 * Implemented control hazard handling for branches and jumps resolved in the EX stage.
 * Implemented RAW hazard detection with pipeline stalls and bubble insertion.
-* Added half-cycle writeback support using a negative-edge register file write, reducing unnecessary stalls for WB-to-ID dependencies.
+* Added half-cycle writeback support using a register file write-through bypass, reducing unnecessary stalls for WB-to-ID dependencies.
 * Created assembly-level test programs and converted them into instruction-memory hex files using an external assembly-to-hex translator.
-* Verified functionality using module-level and CPU-level SystemVerilog testbenches.
+* Verified functionality using module-level and CPU-level cocotb testbenches (Verilator), with a Python RV32I reference model as the golden result for every test program.
 
 ---
 
@@ -73,7 +73,7 @@ The single-cycle CPU executes one full instruction per clock cycle. In this desi
 * **Control Unit**
 
   * Decodes the opcode.
-  * Generates high-level control signals such as `RegWrite`, `MemRead`, `MemWrite`, `Branch`, `Jump`, `ALUSrc`, and `MemtoReg`.
+  * Generates high-level control signals such as `reg_write`, `mem_read`, `mem_write`, `branch`, `jal`/`jalr`, `alu_src_imm`, `alu_src_pc`, and `mem_to_reg`.
 
 * **Register File**
 
@@ -150,10 +150,10 @@ Responsibilities:
 
 The ID stage also outputs metadata such as:
 
-* `id_rs1_addr`
-* `id_rs2_addr`
-* `id_uses_rs1`
-* `id_uses_rs2`
+* `rs1_addr_o`
+* `rs2_addr_o`
+* `uses_rs1_o`
+* `uses_rs2_o`
 
 These signals are important because the hazard unit should only stall on true dependencies. For example, not every instruction actually uses both `rs1` and `rs2`.
 
@@ -258,9 +258,9 @@ This removes incorrectly fetched instructions from the pipeline.
 Simplified behavior:
 
 ```systemverilog
-if (redirect_taken) begin
-    if_id_flush = 1'b1;
-    id_ex_flush = 1'b1;
+if (redirect_taken_i) begin
+    if_id_flush_o = 1'b1;
+    id_ex_flush_o = 1'b1;
 end
 ```
 
@@ -293,43 +293,43 @@ The hazard unit detects when the instruction in ID depends on an older instructi
 
 Important inputs include:
 
-* `redirect_taken`
+* `redirect_taken_i`
 
   * Indicates that a branch or jump redirect occurred.
 
 * ID-stage source register information:
 
-  * `id_rs1_addr`
-  * `id_rs2_addr`
-  * `id_uses_rs1`
-  * `id_uses_rs2`
+  * `id_rs1_addr_i`
+  * `id_rs2_addr_i`
+  * `id_uses_rs1_i`
+  * `id_uses_rs2_i`
 
 * Destination register and write-enable information from later pipeline stages:
 
-  * `id_ex_rd_addr`
-  * `id_ex_RegWrite`
-  * `ex_mem_rd_addr`
-  * `ex_mem_RegWrite`
-  * `mem_wb_rd_addr`
-  * `mem_wb_RegWrite`
+  * `ex_rd_addr_i`
+  * `ex_reg_write_i`
+  * `mem_rd_addr_i`
+  * `mem_reg_write_i`
+  * `wb_rd_addr_i`
+  * `wb_reg_write_i`
 
 ### Hazard Unit Outputs
 
 The hazard unit controls stalls and flushes:
 
-* `pc_stall`
+* `pc_stall_o`
 
   * Freezes the PC.
 
-* `if_id_stall`
+* `if_id_stall_o`
 
   * Freezes the IF/ID pipeline register.
 
-* `if_id_flush`
+* `if_id_flush_o`
 
   * Clears the IF/ID pipeline register.
 
-* `id_ex_flush`
+* `id_ex_flush_o`
 
   * Clears the ID/EX pipeline register, inserting a bubble.
 
@@ -343,21 +343,21 @@ A simplified RAW hazard condition is:
 
 ```systemverilog
 raw_hazard_rs1 =
-    id_uses_rs1 &&
-    (id_rs1_addr != 5'd0) &&
+    id_uses_rs1_i &&
+    (id_rs1_addr_i != 5'd0) &&
     (
-        (id_ex_RegWrite  && (id_ex_rd_addr  == id_rs1_addr)) ||
-        (ex_mem_RegWrite && (ex_mem_rd_addr == id_rs1_addr)) ||
-        (mem_wb_RegWrite && (mem_wb_rd_addr == id_rs1_addr))
+        (ex_reg_write_i  && (ex_rd_addr_i  == id_rs1_addr_i)) ||
+        (mem_reg_write_i && (mem_rd_addr_i == id_rs1_addr_i)) ||
+        (wb_reg_write_i  && (wb_rd_addr_i  == id_rs1_addr_i))
     );
 
 raw_hazard_rs2 =
-    id_uses_rs2 &&
-    (id_rs2_addr != 5'd0) &&
+    id_uses_rs2_i &&
+    (id_rs2_addr_i != 5'd0) &&
     (
-        (id_ex_RegWrite  && (id_ex_rd_addr  == id_rs2_addr)) ||
-        (ex_mem_RegWrite && (ex_mem_rd_addr == id_rs2_addr)) ||
-        (mem_wb_RegWrite && (mem_wb_rd_addr == id_rs2_addr))
+        (ex_reg_write_i  && (ex_rd_addr_i  == id_rs2_addr_i)) ||
+        (mem_reg_write_i && (mem_rd_addr_i == id_rs2_addr_i)) ||
+        (wb_reg_write_i  && (wb_rd_addr_i  == id_rs2_addr_i))
     );
 
 raw_hazard = raw_hazard_rs1 || raw_hazard_rs2;
@@ -366,9 +366,9 @@ raw_hazard = raw_hazard_rs1 || raw_hazard_rs2;
 When a RAW hazard is detected:
 
 ```systemverilog
-pc_stall    = 1'b1;
-if_id_stall = 1'b1;
-id_ex_flush = 1'b1;
+pc_stall_o    = 1'b1;
+if_id_stall_o = 1'b1;
+id_ex_flush_o = 1'b1;
 ```
 
 This means:
@@ -386,7 +386,7 @@ This prevents the dependent instruction from reading stale register data.
 
 The CPU also supports a half-cycle writeback optimization.
 
-Instead of writing the register file on the positive edge of the clock, the register file writes on the negative edge. This allows the WB-stage instruction to update the register file halfway through the cycle, before the ID stage reads registers for the next instruction.
+Textbooks describe this as writing the register file on the negative edge, so the WB-stage instruction updates the register file halfway through the cycle, before the ID stage reads it. This design gets the same effect without a negative-edge write: the register file still writes on the positive edge, and its read ports bypass the incoming write data when the read address matches the register being written (`rtl/pipelined/reg_file.sv`). That keeps every flop on one clock edge, which matters for FPGA timing.
 
 Conceptually:
 
@@ -444,13 +444,13 @@ Priority order:
 Simplified behavior:
 
 ```systemverilog
-if (redirect_taken) begin
-    if_id_flush = 1'b1;
-    id_ex_flush = 1'b1;
+if (redirect_taken_i) begin
+    if_id_flush_o = 1'b1;
+    id_ex_flush_o = 1'b1;
 end else if (raw_hazard) begin
-    pc_stall    = 1'b1;
-    if_id_stall = 1'b1;
-    id_ex_flush = 1'b1;
+    pc_stall_o    = 1'b1;
+    if_id_stall_o = 1'b1;
+    id_ex_flush_o = 1'b1;
 end
 ```
 
@@ -610,7 +610,7 @@ RAW hazard tests included:
 
 ### 6. Half-Cycle Writeback Testing
 
-After implementing negative-edge register file writeback, I updated the hazard logic so that MEM/WB dependencies no longer caused stalls.
+After implementing the half-cycle (write-through) register file writeback, I updated the hazard logic so that MEM/WB dependencies no longer caused stalls.
 
 The goal was to verify that a value written in WB could be read by the ID stage in the same cycle.
 
@@ -639,16 +639,43 @@ The testbench includes:
 * Memory checking tasks
 * Debug halt detection
 
-The testbench uses memory checks to validate final program results.
+Every program in `tests/hex` is also executed on a Python RV32I reference model (`tb/models.py`), and the final data memory and all 32 registers of the RTL are compared against it, alongside hand-checked expected values. See [Running the Tests](#running-the-tests).
 
-Example concept:
+---
 
-```systemverilog
-run_program(100, 1'b1);
-check_mem(32'd64, 32'h0000000D);
+## Running the Tests
+
+Simulation uses [cocotb](https://www.cocotb.org/) on Verilator; synthesis is planned with Yosys.
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install cocotb pytest pytest-xdist
+.venv/bin/pytest tb/test_runner.py -n auto          # everything, both cores
+.venv/bin/pytest tb/test_runner.py -k pipelined     # one design
+.venv/bin/pytest tb/test_runner.py -k cpu_core -s   # whole-program tests, prints cycles/CPI
+WAVES=1 .venv/bin/pytest tb/test_runner.py -k "pipelined-cpu_core"   # dump an FST waveform
 ```
 
-The `check_mem` task uses byte addresses, matching the CPU’s byte-addressable memory system.
+Layout:
+
+* `tb/test_runner.py` builds each DUT with Verilator and runs its cocotb module; it also lints both cores with `verilator -Wall`.
+* `tb/utils.py` holds shared helpers: clock/reset, `settle()`/`tick()`, `expect()`/`expect_all()`, memory peeking, `run_program()`.
+* `tb/models.py` holds the reference models: constants parsed from `cpu_defs_pkg.sv`, an ALU model, and `RV32ISim`, a small RV32I instruction-set simulator.
+* `tb/units/` tests leaf modules against both RTL trees, `tb/pipelined/` tests the pipeline stages, and `tb/cpu/` runs every program in `tests/hex` on each core.
+
+Build output goes to `sim_build/` (git-ignored).
+
+---
+
+## RTL Coding Conventions
+
+* Ports are ANSI-style, one per line, with direction, type and width aligned: `input  logic [31:0] addr_i,`.
+* Port suffixes: `_i` for inputs, `_o` for outputs. Clock and reset are `clk_i` and `rst_i` (synchronous, active-high).
+* Internal signal suffixes: `_r` for anything assigned in an `always_ff` (flops and memories), `_w` for combinational nets.
+* Signal names are lower `snake_case`; enum values and parameters are `UPPER_CASE`.
+* Packages are imported in the module header (`module alu import cpu_defs_pkg::*; (...)`), not at file scope.
+* Instance names use a `u_` prefix (`u_reg_file`, `u_alu`).
+* Pipeline signals in `cpu_core` carry the stage that owns them as a prefix (`ex_alu_result_w`, `mem_rd_addr_w`).
 
 ---
 
@@ -692,7 +719,7 @@ This better matches RV32I behavior and allows support for byte, halfword, and wo
 
 The CPU uses `ebreak` as a clean way to terminate test programs in simulation.
 
-Instead of relying on a fixed cycle count only, test programs end with `ebreak`, and the testbench waits for the halt signal.
+Instead of relying on a fixed cycle count only, test programs end with `ebreak`, and the testbench waits for the `debug_halt_o` signal.
 
 ---
 

@@ -1,69 +1,67 @@
-import cpu_defs_pkg::*;
+// EX: ALU, branch/jump resolution.
+module ex_stage
+    import cpu_defs_pkg::*;
+(
+    input  logic [31:0] rs1_data_i,
+    input  logic [31:0] rs2_data_i,
+    input  logic [31:0] imm_i,
+    input  logic [31:0] pc_i,
 
-module ex_stage(
-    input logic [31:0] rs1_data,
-    input logic [31:0] rs2_data,
-    input logic [31:0] imm,
-    input logic [31:0] pc,
-    
-    // control signals
-    input logic ALUSrcA,
-    input logic ALUSrcB,
-    input alu_ctrl_t ALUctrl,
-    input logic Branch,
-    input logic JAL,
-    input logic JALR,
-    
-    output logic [31:0] ex_alu_result,
-    output logic [31:0] ex_redirect_target,
-    output logic ex_redirect_taken
+    // control
+    input  logic        alu_src_imm_i,      // operand B: 0 = rs2, 1 = imm
+    input  logic        alu_src_pc_i,       // operand A: 0 = rs1, 1 = PC
+    input  alu_ctrl_t   alu_ctrl_i,
+    input  logic        branch_i,
+    input  logic        jal_i,
+    input  logic        jalr_i,
+
+    output logic [31:0] alu_result_o,
+    output logic [31:0] redirect_target_o,
+    output logic        redirect_taken_o
 );
 
-    logic [31:0] input_1;   // input_1 into ALU
-    logic [31:0] input_2;   // input_2 into ALU
-    logic branch_cond;      // output branch_cond from ALU, if Branch and branch_cond, redirect_taken = 1
-    logic [31:0] pc_plus_imm;
-    logic [31:0] alu_result;
-    
-    mux32 ALUSrcA_mux (
-        .A(rs2_data),
-        .B(imm),
-        .sel(ALUSrcA),
-        .result(input_2)
+    logic [31:0] alu_op_a_w;
+    logic [31:0] alu_op_b_w;
+    logic        branch_cond_w;
+    logic [31:0] pc_plus_imm_w;
+
+    mux32 u_alu_src_imm_mux (
+        .a_i   (rs2_data_i),
+        .b_i   (imm_i),
+        .sel_i (alu_src_imm_i),
+        .y_o   (alu_op_b_w)
     );
-    
-    mux32 ALUSrcB_mux (
-        .A(rs1_data),
-        .B(pc),
-        .sel(ALUSrcB),
-        .result(input_1)
+
+    mux32 u_alu_src_pc_mux (
+        .a_i   (rs1_data_i),
+        .b_i   (pc_i),
+        .sel_i (alu_src_pc_i),
+        .y_o   (alu_op_a_w)
     );
-    
-    alu alu_unit (
-        .ALUctrl(ALUctrl),
-        .input_1(input_1),
-        .input_2(input_2),
-        .result(alu_result),
-        .branch_cond(branch_cond)
+
+    alu u_alu (
+        .alu_ctrl_i    (alu_ctrl_i),
+        .op_a_i        (alu_op_a_w),
+        .op_b_i        (alu_op_b_w),
+        .result_o      (alu_result_o),
+        .branch_cond_o (branch_cond_w)
     );
-    
-    adder pc_adder (
-        .A(pc),
-        .B(imm),
-        .S(pc_plus_imm)
+
+    adder u_pc_plus_imm (
+        .a_i   (pc_i),
+        .b_i   (imm_i),
+        .sum_o (pc_plus_imm_w)
     );
-    
-    redirect_logic redirect_log (
-        .pc_plus_imm(pc_plus_imm),
-        .Branch(Branch),
-        .branch_cond(branch_cond),
-        .JAL(JAL),
-        .JALR(JALR),
-        .alu_result(alu_result),
-        .redirect_target(ex_redirect_target),
-        .redirect_taken(ex_redirect_taken)
+
+    redirect_logic u_redirect_logic (
+        .pc_plus_imm_i     (pc_plus_imm_w),
+        .branch_i          (branch_i),
+        .branch_cond_i     (branch_cond_w),
+        .jal_i             (jal_i),
+        .jalr_i            (jalr_i),
+        .alu_result_i      (alu_result_o),
+        .redirect_target_o (redirect_target_o),
+        .redirect_taken_o  (redirect_taken_o)
     );
-    
-    assign ex_alu_result = alu_result;
 
 endmodule

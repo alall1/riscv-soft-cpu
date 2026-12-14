@@ -1,16 +1,22 @@
-module pc(
-    input logic clk,
-    input logic reset,
-    input logic [31:0] pc_next,
-    input logic pc_stall,
-    output logic [31:0] pc
+// Program counter register (synchronous, active-high reset) with stall.
+module pc (
+    input  logic        clk_i,
+    input  logic        rst_i,
+
+    input  logic        stall_i,        // hold the current PC
+    input  logic [31:0] pc_next_i,
+    output logic [31:0] pc_o
 );
 
-    always_ff @(posedge clk) begin
-        if (reset)
-            pc = 32'h00000000;
-        else if (~pc_stall)
-            pc = pc_next;
+    logic [31:0] pc_r;
+
+    always_ff @(posedge clk_i) begin
+        if (rst_i)
+            pc_r <= 32'h00000000;
+        else if (!stall_i)
+            pc_r <= pc_next_i;
     end
+
+    assign pc_o = pc_r;
 
 endmodule

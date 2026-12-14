@@ -1,122 +1,100 @@
-import cpu_defs_pkg::*;
+// ID/EX pipeline register. Flush inserts a bubble (all control deasserted).
+module id_ex_reg
+    import cpu_defs_pkg::*;
+(
+    input  logic        clk_i,
+    input  logic        rst_i,
 
-module id_ex_reg (
-    input logic clk,
-    input logic reset,
-    
-    input logic id_ex_flush,
-    
-    input logic [31:0] id_rs1_data,
-    input logic [31:0] id_rs2_data,
-    input logic [4:0] id_rd_addr,
-    input logic [31:0] id_imm,
-    input logic [31:0] id_pc,
-    input logic [31:0] id_pc_plus_4,
-    input logic id_is_ebreak,
-    
-    output logic [31:0] ex_rs1_data,
-    output logic [31:0] ex_rs2_data,
-    output logic [4:0] ex_rd_addr,
-    output logic [31:0] ex_imm,
-    output logic [31:0] ex_pc,
-    output logic [31:0] ex_pc_plus_4,
-    output logic ex_is_ebreak,
-    
-    // control signals
-    input logic id_RegWrite,
-    input logic id_ALUSrcA,
-    input logic id_ALUSrcB,
-    input logic id_MemRead,
-    input logic id_MemWrite,
-    input logic id_MemtoReg,
-    input logic id_Branch,
-    input logic id_JAL,
-    input logic id_JALR,
-    input logic id_JumpWrite,
-    input alu_ctrl_t id_ALUctrl,
-    input mem_op_t id_MemOp,
-    
-    output logic ex_RegWrite,
-    output logic ex_ALUSrcA,
-    output logic ex_ALUSrcB,
-    output logic ex_MemRead,
-    output logic ex_MemWrite,
-    output logic ex_MemtoReg,
-    output logic ex_Branch,
-    output logic ex_JAL,
-    output logic ex_JALR,
-    output logic ex_JumpWrite,
-    output alu_ctrl_t ex_ALUctrl,
-    output mem_op_t ex_MemOp
+    input  logic        flush_i,
+
+    // datapath
+    input  logic [31:0] id_rs1_data_i,
+    input  logic [31:0] id_rs2_data_i,
+    input  logic [4:0]  id_rd_addr_i,
+    input  logic [31:0] id_imm_i,
+    input  logic [31:0] id_pc_i,
+    input  logic [31:0] id_pc_plus_4_i,
+    input  logic        id_is_ebreak_i,
+
+    output logic [31:0] ex_rs1_data_o,
+    output logic [31:0] ex_rs2_data_o,
+    output logic [4:0]  ex_rd_addr_o,
+    output logic [31:0] ex_imm_o,
+    output logic [31:0] ex_pc_o,
+    output logic [31:0] ex_pc_plus_4_o,
+    output logic        ex_is_ebreak_o,
+
+    // control
+    input  logic        id_reg_write_i,
+    input  logic        id_alu_src_imm_i,
+    input  logic        id_alu_src_pc_i,
+    input  logic        id_mem_read_i,
+    input  logic        id_mem_write_i,
+    input  logic        id_mem_to_reg_i,
+    input  logic        id_branch_i,
+    input  logic        id_jal_i,
+    input  logic        id_jalr_i,
+    input  logic        id_jump_write_i,
+    input  alu_ctrl_t   id_alu_ctrl_i,
+    input  mem_op_t     id_mem_op_i,
+
+    output logic        ex_reg_write_o,
+    output logic        ex_alu_src_imm_o,
+    output logic        ex_alu_src_pc_o,
+    output logic        ex_mem_read_o,
+    output logic        ex_mem_write_o,
+    output logic        ex_mem_to_reg_o,
+    output logic        ex_branch_o,
+    output logic        ex_jal_o,
+    output logic        ex_jalr_o,
+    output logic        ex_jump_write_o,
+    output alu_ctrl_t   ex_alu_ctrl_o,
+    output mem_op_t     ex_mem_op_o
 );
 
-    always_ff @(posedge clk) begin
-        if (reset) begin
-            ex_rs1_data <= 32'h00000000;
-            ex_rs2_data <= 32'h00000000;
-            ex_rd_addr <= 5'b00000;
-            ex_imm <= 32'h00000000;
-            ex_pc <= 32'h00000000;
-            ex_pc_plus_4 <= 32'h00000000;
-            ex_is_ebreak <= 1'b0;
-            
-            // control signals
-            ex_RegWrite <= 1'b0;
-            ex_ALUSrcA <= 1'b0;
-            ex_ALUSrcB <= 1'b0;
-            ex_MemRead <= 1'b0;
-            ex_MemWrite <= 1'b0;
-            ex_MemtoReg <= 1'b0;
-            ex_Branch <= 1'b0;
-            ex_JAL <= 1'b0;
-            ex_JALR <= 1'b0;
-            ex_JumpWrite <= 1'b0;
-            ex_ALUctrl <= ALU_ADD;
-            ex_MemOp <= MEM_WORD;
-        end else if (id_ex_flush) begin
-            ex_rs1_data <= 32'h00000000;
-            ex_rs2_data <= 32'h00000000;
-            ex_rd_addr <= 5'b00000;
-            ex_imm <= 32'h00000000;
-            ex_pc <= 32'h00000000;
-            ex_pc_plus_4 <= 32'h00000000;
-            ex_is_ebreak <= 1'b0;
-            
-            // control signals
-            ex_RegWrite <= 1'b0;
-            ex_ALUSrcA <= 1'b0;
-            ex_ALUSrcB <= 1'b0;
-            ex_MemRead <= 1'b0;
-            ex_MemWrite <= 1'b0;
-            ex_MemtoReg <= 1'b0;
-            ex_Branch <= 1'b0;
-            ex_JAL <= 1'b0;
-            ex_JALR <= 1'b0;
-            ex_JumpWrite <= 1'b0;
-            ex_ALUctrl <= ALU_ADD;
-            ex_MemOp <= MEM_WORD;
+    always_ff @(posedge clk_i) begin
+        if (rst_i || flush_i) begin
+            ex_rs1_data_o    <= 32'h00000000;
+            ex_rs2_data_o    <= 32'h00000000;
+            ex_rd_addr_o     <= 5'b00000;
+            ex_imm_o         <= 32'h00000000;
+            ex_pc_o          <= 32'h00000000;
+            ex_pc_plus_4_o   <= 32'h00000000;
+            ex_is_ebreak_o   <= 1'b0;
+
+            ex_reg_write_o   <= 1'b0;
+            ex_alu_src_imm_o <= 1'b0;
+            ex_alu_src_pc_o  <= 1'b0;
+            ex_mem_read_o    <= 1'b0;
+            ex_mem_write_o   <= 1'b0;
+            ex_mem_to_reg_o  <= 1'b0;
+            ex_branch_o      <= 1'b0;
+            ex_jal_o         <= 1'b0;
+            ex_jalr_o        <= 1'b0;
+            ex_jump_write_o  <= 1'b0;
+            ex_alu_ctrl_o    <= ALU_ADD;
+            ex_mem_op_o      <= MEM_WORD;
         end else begin
-            ex_rs1_data <= id_rs1_data;
-            ex_rs2_data <= id_rs2_data;
-            ex_rd_addr <= id_rd_addr;
-            ex_imm <= id_imm;
-            ex_pc <= id_pc;
-            ex_pc_plus_4 <= id_pc_plus_4;
-            ex_is_ebreak <= id_is_ebreak;
-            
-            // control signals
-            ex_RegWrite <= id_RegWrite;
-            ex_ALUSrcA <= id_ALUSrcA;
-            ex_ALUSrcB <= id_ALUSrcB;
-            ex_MemRead <= id_MemRead;
-            ex_MemWrite <= id_MemWrite;
-            ex_MemtoReg <= id_MemtoReg;
-            ex_Branch <= id_Branch;
-            ex_JAL <= id_JAL;
-            ex_JALR <= id_JALR;
-            ex_JumpWrite <= id_JumpWrite;
-            ex_ALUctrl <= id_ALUctrl;
-            ex_MemOp <= id_MemOp;
+            ex_rs1_data_o    <= id_rs1_data_i;
+            ex_rs2_data_o    <= id_rs2_data_i;
+            ex_rd_addr_o     <= id_rd_addr_i;
+            ex_imm_o         <= id_imm_i;
+            ex_pc_o          <= id_pc_i;
+            ex_pc_plus_4_o   <= id_pc_plus_4_i;
+            ex_is_ebreak_o   <= id_is_ebreak_i;
+
+            ex_reg_write_o   <= id_reg_write_i;
+            ex_alu_src_imm_o <= id_alu_src_imm_i;
+            ex_alu_src_pc_o  <= id_alu_src_pc_i;
+            ex_mem_read_o    <= id_mem_read_i;
+            ex_mem_write_o   <= id_mem_write_i;
+            ex_mem_to_reg_o  <= id_mem_to_reg_i;
+            ex_branch_o      <= id_branch_i;
+            ex_jal_o         <= id_jal_i;
+            ex_jalr_o        <= id_jalr_i;
+            ex_jump_write_o  <= id_jump_write_i;
+            ex_alu_ctrl_o    <= id_alu_ctrl_i;
+            ex_mem_op_o      <= id_mem_op_i;
         end
     end
 

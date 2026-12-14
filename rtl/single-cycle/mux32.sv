@@ -1,12 +1,11 @@
-module mux32(
-    input logic [31:0] A,   // result = A if sel = 0
-    input logic [31:0] B,   // result = B if sel = 1
-    input logic sel,
-    output logic [31:0] result
+// 32-bit 2:1 mux. y_o = sel_i ? b_i : a_i
+module mux32 (
+    input  logic [31:0] a_i,    // selected when sel_i = 0
+    input  logic [31:0] b_i,    // selected when sel_i = 1
+    input  logic        sel_i,
+    output logic [31:0] y_o
 );
 
-    always_comb begin
-        result = (sel) ? B : A;
-    end
+    assign y_o = sel_i ? b_i : a_i;
 
 endmodule

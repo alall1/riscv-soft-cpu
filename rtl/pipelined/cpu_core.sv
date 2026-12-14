@@ -1,350 +1,362 @@
-`timescale 1ns / 1ps
-
-import cpu_defs_pkg::*;
-
-module cpu_core #(
+// 5-stage pipelined RV32I core (IF, ID, EX, MEM, WB).
+// Branches/jumps resolve in EX; RAW hazards stall in ID (no forwarding);
+// the register file bypasses WB -> ID ("half-cycle WB").
+module cpu_core
+    import cpu_defs_pkg::*;
+#(
     parameter string PROGRAM_FILE = "program_file.mem"
-)(
-    input logic clk,
-    input logic reset,
-    output logic debug_halt
+) (
+    input  logic clk_i,
+    input  logic rst_i,
+    output logic debug_halt_o
 );
 
-    // hazard unit signals
-    logic if_id_flush;
-    logic id_ex_flush;
-    
-    logic pc_stall;
-    logic if_id_stall;
-    
-    logic [4:0] id_rs1_addr;
-    logic [4:0] id_rs2_addr;
-    logic id_uses_rs1;
-    logic id_uses_rs2;
+    // ------------------------------------------------------------------
+    // Hazard unit
+    // ------------------------------------------------------------------
+    logic        if_id_flush_w;
+    logic        id_ex_flush_w;
+    logic        pc_stall_w;
+    logic        if_id_stall_w;
 
-    // IF stage input signals
-    logic [31:0] ex_redirect_target;
-    logic ex_redirect_taken;
-    
-    // IF/ID input signals
-    logic [31:0] if_instr;
-    logic [31:0] if_pc;
-    logic [31:0] if_pc_plus_4;
-    logic if_is_ebreak;
-    
-    // IF/ID output signals
-    logic [31:0] id_instr;
-    logic [31:0] id_pc;
-    logic [31:0] id_pc_plus_4;
-    logic id_is_ebreak;
+    // ------------------------------------------------------------------
+    // IF
+    // ------------------------------------------------------------------
+    logic [31:0] if_instr_w;
+    logic [31:0] if_pc_w;
+    logic [31:0] if_pc_plus_4_w;
+    logic        if_is_ebreak_w;
 
+    // ------------------------------------------------------------------
+    // ID
+    // ------------------------------------------------------------------
+    logic [31:0] id_instr_w;
+    logic [31:0] id_pc_w;
+    logic [31:0] id_pc_plus_4_w;
+    logic        id_is_ebreak_w;
+
+    logic [4:0]  id_rs1_addr_w;
+    logic [4:0]  id_rs2_addr_w;
+    logic        id_uses_rs1_w;
+    logic        id_uses_rs2_w;
+
+    logic [31:0] id_rs1_data_w;
+    logic [31:0] id_rs2_data_w;
+    logic [4:0]  id_rd_addr_w;
+    logic [31:0] id_imm_w;
+
+    logic        id_reg_write_w;
+    logic        id_alu_src_imm_w;
+    logic        id_alu_src_pc_w;
+    logic        id_mem_read_w;
+    logic        id_mem_write_w;
+    logic        id_mem_to_reg_w;
+    logic        id_branch_w;
+    logic        id_jal_w;
+    logic        id_jalr_w;
+    logic        id_jump_write_w;
+    alu_ctrl_t   id_alu_ctrl_w;
+    mem_op_t     id_mem_op_w;
+
+    // ------------------------------------------------------------------
+    // EX
+    // ------------------------------------------------------------------
+    logic [31:0] ex_rs1_data_w;
+    logic [31:0] ex_rs2_data_w;
+    logic [4:0]  ex_rd_addr_w;
+    logic [31:0] ex_imm_w;
+    logic [31:0] ex_pc_w;
+    logic [31:0] ex_pc_plus_4_w;
+    logic        ex_is_ebreak_w;
+
+    logic        ex_reg_write_w;
+    logic        ex_alu_src_imm_w;
+    logic        ex_alu_src_pc_w;
+    logic        ex_mem_read_w;
+    logic        ex_mem_write_w;
+    logic        ex_mem_to_reg_w;
+    logic        ex_branch_w;
+    logic        ex_jal_w;
+    logic        ex_jalr_w;
+    logic        ex_jump_write_w;
+    alu_ctrl_t   ex_alu_ctrl_w;
+    mem_op_t     ex_mem_op_w;
+
+    logic [31:0] ex_alu_result_w;
+    logic [31:0] ex_redirect_target_w;
+    logic        ex_redirect_taken_w;
+
+    // ------------------------------------------------------------------
+    // MEM
+    // ------------------------------------------------------------------
+    logic [31:0] mem_alu_result_w;
+    logic [31:0] mem_store_data_w;
+    logic [31:0] mem_pc_plus_4_w;
+    logic [4:0]  mem_rd_addr_w;
+    logic        mem_is_ebreak_w;
+
+    logic        mem_reg_write_w;
+    logic        mem_mem_read_w;
+    logic        mem_mem_write_w;
+    logic        mem_mem_to_reg_w;
+    logic        mem_jump_write_w;
+    mem_op_t     mem_mem_op_w;
+
+    logic [31:0] mem_read_data_w;
+
+    // ------------------------------------------------------------------
+    // WB
+    // ------------------------------------------------------------------
+    logic [31:0] wb_alu_result_w;
+    logic [31:0] wb_read_data_w;
+    logic [31:0] wb_pc_plus_4_w;
+    logic [4:0]  wb_rd_addr_w;
+    logic        wb_is_ebreak_w;
+
+    logic        wb_reg_write_w;
+    logic        wb_mem_to_reg_w;
+    logic        wb_jump_write_w;
+
+    logic [31:0] wb_rd_wdata_w;
+
+    // ==================================================================
+    // IF
+    // ==================================================================
     if_stage #(
-        .PROGRAM_FILE(PROGRAM_FILE)
-    ) fetch (
-        .clk(clk),
-        .reset(reset),
-        
-        .pc_stall(pc_stall),
-        
-        .redirect_target(ex_redirect_target),
-        .redirect_taken(ex_redirect_taken),
-        
-        .if_instr(if_instr),
-        .if_pc(if_pc),
-        .if_pc_plus_4(if_pc_plus_4),
-        .if_is_ebreak(if_is_ebreak)
-    );
-    
-    if_id_reg if_id_register (
-        .clk(clk),
-        .reset(reset),
-        
-        .if_id_flush(if_id_flush),
-        .if_id_stall(if_id_stall),
-        
-        .if_instr(if_instr),
-        .if_pc(if_pc),
-        .if_pc_plus_4(if_pc_plus_4),
-        .if_is_ebreak(if_is_ebreak),
-        
-        .id_instr(id_instr),
-        .id_pc(id_pc),
-        .id_pc_plus_4(id_pc_plus_4),
-        .id_is_ebreak(id_is_ebreak)
-    );
-    
-    // ID stage input signals
-    logic [31:0] wb_write_data;
-    logic [4:0] wb_rd_addr;
-    logic wb_RegWrite;
-    
-    // ID/EX input signals
-    logic [31:0] id_rs1_data;
-    logic [31:0] id_rs2_data;
-    logic [4:0] id_rd_addr;
-    logic [31:0] id_imm;
-    
-    logic id_RegWrite;
-    logic id_ALUSrcA;
-    logic id_ALUSrcB;
-    logic id_MemRead;
-    logic id_MemWrite;
-    logic id_MemtoReg;
-    logic id_Branch;
-    logic id_JAL;
-    logic id_JALR;
-    logic id_JumpWrite;
-    alu_ctrl_t id_ALUctrl;
-    mem_op_t id_MemOp;
-    
-    // ID/EX output signals
-    logic [31:0] ex_rs1_data;
-    logic [31:0] ex_rs2_data;
-    logic [4:0] ex_rd_addr;
-    logic [31:0] ex_imm;
-    logic [31:0] ex_pc;
-    logic [31:0] ex_pc_plus_4;
-    logic ex_is_ebreak;
-
-    logic ex_RegWrite;
-    logic ex_ALUSrcA;
-    logic ex_ALUSrcB;
-    logic ex_MemRead;
-    logic ex_MemWrite;
-    logic ex_MemtoReg;
-    logic ex_Branch;
-    logic ex_JAL;
-    logic ex_JALR;
-    logic ex_JumpWrite;
-    alu_ctrl_t ex_ALUctrl;
-    mem_op_t ex_MemOp;
-    
-    id_stage decode (
-        .clk(clk),
-        .reset(reset),
-        
-        .instr(id_instr),
-        .wb_write_data(wb_write_data),
-        .wb_rd_addr(wb_rd_addr),
-        .wb_RegWrite(wb_RegWrite),
-        
-        .id_rs1_addr(id_rs1_addr),
-        .id_rs2_addr(id_rs2_addr),
-        .id_uses_rs1(id_uses_rs1),
-        .id_uses_rs2(id_uses_rs2),
-        
-        .id_rs1_data(id_rs1_data),
-        .id_rs2_data(id_rs2_data),
-        .id_rd_addr(id_rd_addr),
-        .id_imm(id_imm),
-        
-        .id_RegWrite(id_RegWrite),
-        .id_ALUSrcA(id_ALUSrcA),
-        .id_ALUSrcB(id_ALUSrcB),
-        .id_MemRead(id_MemRead),
-        .id_MemWrite(id_MemWrite),
-        .id_MemtoReg(id_MemtoReg),
-        .id_Branch(id_Branch),
-        .id_JAL(id_JAL),
-        .id_JALR(id_JALR),
-        .id_JumpWrite(id_JumpWrite),
-        .id_ALUctrl(id_ALUctrl),
-        .id_MemOp(id_MemOp)
-    );
-    
-    id_ex_reg id_ex_register (
-        .clk(clk),
-        .reset(reset),
-        
-        .id_ex_flush(id_ex_flush),
-    
-        .id_rs1_data(id_rs1_data),
-        .id_rs2_data(id_rs2_data),
-        .id_rd_addr(id_rd_addr),
-        .id_imm(id_imm),
-        .id_pc(id_pc),
-        .id_pc_plus_4(id_pc_plus_4),
-        .id_is_ebreak(id_is_ebreak),
-    
-        .ex_rs1_data(ex_rs1_data),
-        .ex_rs2_data(ex_rs2_data),
-        .ex_rd_addr(ex_rd_addr),
-        .ex_imm(ex_imm),
-        .ex_pc(ex_pc),
-        .ex_pc_plus_4(ex_pc_plus_4),
-        .ex_is_ebreak(ex_is_ebreak),
-    
-        .id_RegWrite(id_RegWrite),
-        .id_ALUSrcA(id_ALUSrcA),
-        .id_ALUSrcB(id_ALUSrcB),
-        .id_MemRead(id_MemRead),
-        .id_MemWrite(id_MemWrite),
-        .id_MemtoReg(id_MemtoReg),
-        .id_Branch(id_Branch),
-        .id_JAL(id_JAL),
-        .id_JALR(id_JALR),
-        .id_JumpWrite(id_JumpWrite),
-        .id_ALUctrl(id_ALUctrl),
-        .id_MemOp(id_MemOp),
-    
-        .ex_RegWrite(ex_RegWrite),
-        .ex_ALUSrcA(ex_ALUSrcA),
-        .ex_ALUSrcB(ex_ALUSrcB),
-        .ex_MemRead(ex_MemRead),
-        .ex_MemWrite(ex_MemWrite),
-        .ex_MemtoReg(ex_MemtoReg),
-        .ex_Branch(ex_Branch),
-        .ex_JAL(ex_JAL),
-        .ex_JALR(ex_JALR),
-        .ex_JumpWrite(ex_JumpWrite),
-        .ex_ALUctrl(ex_ALUctrl),
-        .ex_MemOp(ex_MemOp)
+        .PROGRAM_FILE (PROGRAM_FILE)
+    ) u_if_stage (
+        .clk_i             (clk_i),
+        .rst_i             (rst_i),
+        .pc_stall_i        (pc_stall_w),
+        .redirect_target_i (ex_redirect_target_w),
+        .redirect_taken_i  (ex_redirect_taken_w),
+        .instr_o           (if_instr_w),
+        .pc_o              (if_pc_w),
+        .pc_plus_4_o       (if_pc_plus_4_w),
+        .is_ebreak_o       (if_is_ebreak_w)
     );
 
-    // EX/MEM input signals
-    logic [31:0] ex_alu_result;
-    
-    // EX/MEM output signals
-    logic [31:0] mem_alu_result;
-    logic [31:0] mem_store_data;
-    logic [31:0] mem_pc_plus_4;
-    logic [4:0] mem_rd_addr;
-    logic mem_is_ebreak;
-    
-    logic mem_RegWrite;
-    logic mem_MemRead;
-    logic mem_MemWrite;
-    logic mem_MemtoReg;
-    logic mem_JumpWrite;
-    mem_op_t mem_MemOp;
-    
-    ex_stage execute (
-        .rs1_data(ex_rs1_data),
-        .rs2_data(ex_rs2_data),
-        .imm(ex_imm),
-        .pc(ex_pc),
-        .ALUSrcA(ex_ALUSrcA),
-        .ALUSrcB(ex_ALUSrcB),
-        .ALUctrl(ex_ALUctrl),
-        .Branch(ex_Branch),
-        .JAL(ex_JAL),
-        .JALR(ex_JALR),
-        .ex_alu_result(ex_alu_result),
-        .ex_redirect_target(ex_redirect_target),
-        .ex_redirect_taken(ex_redirect_taken)
+    if_id_reg u_if_id_reg (
+        .clk_i          (clk_i),
+        .rst_i          (rst_i),
+        .flush_i        (if_id_flush_w),
+        .stall_i        (if_id_stall_w),
+        .if_instr_i     (if_instr_w),
+        .if_pc_i        (if_pc_w),
+        .if_pc_plus_4_i (if_pc_plus_4_w),
+        .if_is_ebreak_i (if_is_ebreak_w),
+        .id_instr_o     (id_instr_w),
+        .id_pc_o        (id_pc_w),
+        .id_pc_plus_4_o (id_pc_plus_4_w),
+        .id_is_ebreak_o (id_is_ebreak_w)
     );
-    
-    ex_mem_reg ex_mem_register (
-        .clk(clk),
-        .reset(reset),
 
-        .ex_alu_result(ex_alu_result),
-        .ex_store_data(ex_rs2_data),
-        .ex_pc_plus_4(ex_pc_plus_4),
-        .ex_rd_addr(ex_rd_addr),
-        .ex_is_ebreak(ex_is_ebreak),
-    
-        .mem_alu_result(mem_alu_result),
-        .mem_store_data(mem_store_data),
-        .mem_pc_plus_4(mem_pc_plus_4),
-        .mem_rd_addr(mem_rd_addr),
-        .mem_is_ebreak(mem_is_ebreak),
-    
-        .ex_RegWrite(ex_RegWrite),
-        .ex_MemRead(ex_MemRead),
-        .ex_MemWrite(ex_MemWrite),
-        .ex_MemtoReg(ex_MemtoReg),
-        .ex_JumpWrite(ex_JumpWrite),
-        .ex_MemOp(ex_MemOp),
-    
-        .mem_RegWrite(mem_RegWrite),
-        .mem_MemRead(mem_MemRead),
-        .mem_MemWrite(mem_MemWrite),
-        .mem_MemtoReg(mem_MemtoReg),
-        .mem_JumpWrite(mem_JumpWrite),
-        .mem_MemOp(mem_MemOp)
+    // ==================================================================
+    // ID
+    // ==================================================================
+    id_stage u_id_stage (
+        .clk_i          (clk_i),
+        .rst_i          (rst_i),
+        .instr_i        (id_instr_w),
+        .wb_rd_wdata_i  (wb_rd_wdata_w),
+        .wb_rd_addr_i   (wb_rd_addr_w),
+        .wb_reg_write_i (wb_reg_write_w),
+        .rs1_addr_o     (id_rs1_addr_w),
+        .rs2_addr_o     (id_rs2_addr_w),
+        .uses_rs1_o     (id_uses_rs1_w),
+        .uses_rs2_o     (id_uses_rs2_w),
+        .rs1_data_o     (id_rs1_data_w),
+        .rs2_data_o     (id_rs2_data_w),
+        .rd_addr_o      (id_rd_addr_w),
+        .imm_o          (id_imm_w),
+        .reg_write_o    (id_reg_write_w),
+        .alu_src_imm_o  (id_alu_src_imm_w),
+        .alu_src_pc_o   (id_alu_src_pc_w),
+        .mem_read_o     (id_mem_read_w),
+        .mem_write_o    (id_mem_write_w),
+        .mem_to_reg_o   (id_mem_to_reg_w),
+        .branch_o       (id_branch_w),
+        .jal_o          (id_jal_w),
+        .jalr_o         (id_jalr_w),
+        .jump_write_o   (id_jump_write_w),
+        .alu_ctrl_o     (id_alu_ctrl_w),
+        .mem_op_o       (id_mem_op_w)
     );
-    
-    // MEM/WB input signals
-    logic [31:0] mem_read_data;
-    
-    // MEM/WB output signals
-    logic [31:0] wb_alu_result;
-    logic [31:0] wb_read_data;
-    logic [31:0] wb_pc_plus_4;
-    logic wb_is_ebreak;
-    
-    logic wb_MemtoReg;
-    logic wb_JumpWrite;
-    
-    mem_stage memory_access (
-        .clk(clk),
-        .alu_result(mem_alu_result),
-        .store_data(mem_store_data),
-        .MemRead(mem_MemRead),
-        .MemWrite(mem_MemWrite),
-        .MemOp(mem_MemOp),
-        .mem_read_data(mem_read_data)
+
+    id_ex_reg u_id_ex_reg (
+        .clk_i            (clk_i),
+        .rst_i            (rst_i),
+        .flush_i          (id_ex_flush_w),
+
+        .id_rs1_data_i    (id_rs1_data_w),
+        .id_rs2_data_i    (id_rs2_data_w),
+        .id_rd_addr_i     (id_rd_addr_w),
+        .id_imm_i         (id_imm_w),
+        .id_pc_i          (id_pc_w),
+        .id_pc_plus_4_i   (id_pc_plus_4_w),
+        .id_is_ebreak_i   (id_is_ebreak_w),
+
+        .ex_rs1_data_o    (ex_rs1_data_w),
+        .ex_rs2_data_o    (ex_rs2_data_w),
+        .ex_rd_addr_o     (ex_rd_addr_w),
+        .ex_imm_o         (ex_imm_w),
+        .ex_pc_o          (ex_pc_w),
+        .ex_pc_plus_4_o   (ex_pc_plus_4_w),
+        .ex_is_ebreak_o   (ex_is_ebreak_w),
+
+        .id_reg_write_i   (id_reg_write_w),
+        .id_alu_src_imm_i (id_alu_src_imm_w),
+        .id_alu_src_pc_i  (id_alu_src_pc_w),
+        .id_mem_read_i    (id_mem_read_w),
+        .id_mem_write_i   (id_mem_write_w),
+        .id_mem_to_reg_i  (id_mem_to_reg_w),
+        .id_branch_i      (id_branch_w),
+        .id_jal_i         (id_jal_w),
+        .id_jalr_i        (id_jalr_w),
+        .id_jump_write_i  (id_jump_write_w),
+        .id_alu_ctrl_i    (id_alu_ctrl_w),
+        .id_mem_op_i      (id_mem_op_w),
+
+        .ex_reg_write_o   (ex_reg_write_w),
+        .ex_alu_src_imm_o (ex_alu_src_imm_w),
+        .ex_alu_src_pc_o  (ex_alu_src_pc_w),
+        .ex_mem_read_o    (ex_mem_read_w),
+        .ex_mem_write_o   (ex_mem_write_w),
+        .ex_mem_to_reg_o  (ex_mem_to_reg_w),
+        .ex_branch_o      (ex_branch_w),
+        .ex_jal_o         (ex_jal_w),
+        .ex_jalr_o        (ex_jalr_w),
+        .ex_jump_write_o  (ex_jump_write_w),
+        .ex_alu_ctrl_o    (ex_alu_ctrl_w),
+        .ex_mem_op_o      (ex_mem_op_w)
     );
-    
-    mem_wb_reg mem_wb_register (
-        .clk(clk),
-        .reset(reset),
-    
-        .mem_alu_result(mem_alu_result),
-        .mem_read_data(mem_read_data),
-        .mem_pc_plus_4(mem_pc_plus_4),
-        .mem_rd_addr(mem_rd_addr),
-        .mem_is_ebreak(mem_is_ebreak),
-    
-        .wb_alu_result(wb_alu_result),
-        .wb_read_data(wb_read_data),
-        .wb_pc_plus_4(wb_pc_plus_4),
-        .wb_rd_addr(wb_rd_addr),
-        .wb_is_ebreak(wb_is_ebreak),
-    
-        .mem_RegWrite(mem_RegWrite),
-        .mem_MemtoReg(mem_MemtoReg),
-        .mem_JumpWrite(mem_JumpWrite),
-    
-        .wb_RegWrite(wb_RegWrite),
-        .wb_MemtoReg(wb_MemtoReg),
-        .wb_JumpWrite(wb_JumpWrite)
+
+    // ==================================================================
+    // EX
+    // ==================================================================
+    ex_stage u_ex_stage (
+        .rs1_data_i        (ex_rs1_data_w),
+        .rs2_data_i        (ex_rs2_data_w),
+        .imm_i             (ex_imm_w),
+        .pc_i              (ex_pc_w),
+        .alu_src_imm_i     (ex_alu_src_imm_w),
+        .alu_src_pc_i      (ex_alu_src_pc_w),
+        .alu_ctrl_i        (ex_alu_ctrl_w),
+        .branch_i          (ex_branch_w),
+        .jal_i             (ex_jal_w),
+        .jalr_i            (ex_jalr_w),
+        .alu_result_o      (ex_alu_result_w),
+        .redirect_target_o (ex_redirect_target_w),
+        .redirect_taken_o  (ex_redirect_taken_w)
     );
-    
-    wb_stage writeback (
-        .alu_result(wb_alu_result),
-        .read_data(wb_read_data),
-        .pc_plus_4(wb_pc_plus_4),
-        .MemtoReg(wb_MemtoReg),
-        .JumpWrite(wb_JumpWrite),
-        .write_data(wb_write_data)
-    );   
-    
-    hazard_unit h_unit (
-        .redirect_taken(ex_redirect_taken),
-        
-        .id_rs1_addr(id_rs1_addr),
-        .id_rs2_addr(id_rs2_addr),
-        .id_uses_rs1(id_uses_rs1),
-        .id_uses_rs2(id_uses_rs2),
-        
-        .id_ex_rd_addr(ex_rd_addr),
-        .id_ex_RegWrite(ex_RegWrite),
-        
-        .ex_mem_rd_addr(mem_rd_addr),
-        .ex_mem_RegWrite(mem_RegWrite),
-        
-        .mem_wb_rd_addr(wb_rd_addr),
-        .mem_wb_RegWrite(wb_RegWrite),
-        
-        .if_id_flush(if_id_flush),
-        .id_ex_flush(id_ex_flush),
-        
-        .pc_stall(pc_stall),
-        .if_id_stall(if_id_stall)
+
+    ex_mem_reg u_ex_mem_reg (
+        .clk_i            (clk_i),
+        .rst_i            (rst_i),
+
+        .ex_alu_result_i  (ex_alu_result_w),
+        .ex_store_data_i  (ex_rs2_data_w),
+        .ex_pc_plus_4_i   (ex_pc_plus_4_w),
+        .ex_rd_addr_i     (ex_rd_addr_w),
+        .ex_is_ebreak_i   (ex_is_ebreak_w),
+
+        .mem_alu_result_o (mem_alu_result_w),
+        .mem_store_data_o (mem_store_data_w),
+        .mem_pc_plus_4_o  (mem_pc_plus_4_w),
+        .mem_rd_addr_o    (mem_rd_addr_w),
+        .mem_is_ebreak_o  (mem_is_ebreak_w),
+
+        .ex_reg_write_i   (ex_reg_write_w),
+        .ex_mem_read_i    (ex_mem_read_w),
+        .ex_mem_write_i   (ex_mem_write_w),
+        .ex_mem_to_reg_i  (ex_mem_to_reg_w),
+        .ex_jump_write_i  (ex_jump_write_w),
+        .ex_mem_op_i      (ex_mem_op_w),
+
+        .mem_reg_write_o  (mem_reg_write_w),
+        .mem_mem_read_o   (mem_mem_read_w),
+        .mem_mem_write_o  (mem_mem_write_w),
+        .mem_mem_to_reg_o (mem_mem_to_reg_w),
+        .mem_jump_write_o (mem_jump_write_w),
+        .mem_mem_op_o     (mem_mem_op_w)
     );
-    
-    assign debug_halt = wb_is_ebreak;
-    
+
+    // ==================================================================
+    // MEM
+    // ==================================================================
+    mem_stage u_mem_stage (
+        .clk_i        (clk_i),
+        .alu_result_i (mem_alu_result_w),
+        .store_data_i (mem_store_data_w),
+        .mem_read_i   (mem_mem_read_w),
+        .mem_write_i  (mem_mem_write_w),
+        .mem_op_i     (mem_mem_op_w),
+        .read_data_o  (mem_read_data_w)
+    );
+
+    mem_wb_reg u_mem_wb_reg (
+        .clk_i            (clk_i),
+        .rst_i            (rst_i),
+
+        .mem_alu_result_i (mem_alu_result_w),
+        .mem_read_data_i  (mem_read_data_w),
+        .mem_pc_plus_4_i  (mem_pc_plus_4_w),
+        .mem_rd_addr_i    (mem_rd_addr_w),
+        .mem_is_ebreak_i  (mem_is_ebreak_w),
+
+        .wb_alu_result_o  (wb_alu_result_w),
+        .wb_read_data_o   (wb_read_data_w),
+        .wb_pc_plus_4_o   (wb_pc_plus_4_w),
+        .wb_rd_addr_o     (wb_rd_addr_w),
+        .wb_is_ebreak_o   (wb_is_ebreak_w),
+
+        .mem_reg_write_i  (mem_reg_write_w),
+        .mem_mem_to_reg_i (mem_mem_to_reg_w),
+        .mem_jump_write_i (mem_jump_write_w),
+
+        .wb_reg_write_o   (wb_reg_write_w),
+        .wb_mem_to_reg_o  (wb_mem_to_reg_w),
+        .wb_jump_write_o  (wb_jump_write_w)
+    );
+
+    // ==================================================================
+    // WB
+    // ==================================================================
+    wb_stage u_wb_stage (
+        .alu_result_i (wb_alu_result_w),
+        .read_data_i  (wb_read_data_w),
+        .pc_plus_4_i  (wb_pc_plus_4_w),
+        .mem_to_reg_i (wb_mem_to_reg_w),
+        .jump_write_i (wb_jump_write_w),
+        .rd_wdata_o   (wb_rd_wdata_w)
+    );
+
+    // ==================================================================
+    // Hazard unit
+    // ==================================================================
+    hazard_unit u_hazard_unit (
+        .redirect_taken_i (ex_redirect_taken_w),
+
+        .id_rs1_addr_i    (id_rs1_addr_w),
+        .id_rs2_addr_i    (id_rs2_addr_w),
+        .id_uses_rs1_i    (id_uses_rs1_w),
+        .id_uses_rs2_i    (id_uses_rs2_w),
+
+        .ex_rd_addr_i     (ex_rd_addr_w),
+        .ex_reg_write_i   (ex_reg_write_w),
+
+        .mem_rd_addr_i    (mem_rd_addr_w),
+        .mem_reg_write_i  (mem_reg_write_w),
+
+        .wb_rd_addr_i     (wb_rd_addr_w),
+        .wb_reg_write_i   (wb_reg_write_w),
+
+        .if_id_flush_o    (if_id_flush_w),
+        .id_ex_flush_o    (id_ex_flush_w),
+        .pc_stall_o       (pc_stall_w),
+        .if_id_stall_o    (if_id_stall_w)
+    );
+
+    assign debug_halt_o = wb_is_ebreak_w;
+
 endmodule

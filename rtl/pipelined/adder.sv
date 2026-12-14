@@ -1,11 +1,10 @@
-module adder(
-    input logic [31:0] A,
-    input logic [31:0] B,
-    output logic [31:0] S
+// 32-bit combinational adder.
+module adder (
+    input  logic [31:0] a_i,
+    input  logic [31:0] b_i,
+    output logic [31:0] sum_o
 );
 
-    always_comb begin
-        S = A + B;
-    end
+    assign sum_o = a_i + b_i;
 
 endmodule

@@ -1,39 +1,39 @@
-import cpu_defs_pkg::*;
-
-module imm_generator(
-    input logic [31:0] instr,
-    output logic [31:0] imm
+module imm_generator
+    import cpu_defs_pkg::*;
+(
+    input  logic [31:0] instr_i,
+    output logic [31:0] imm_o
 );
 
     always_comb begin
-        case (instr[6:0])
+        case (instr_i[6:0])
             OPCODE_ITYPE,
             OPCODE_LOADS,
             OPCODE_JALR: begin
-                imm = {{20{instr[31]}}, instr[31:20]};
+                imm_o = {{20{instr_i[31]}}, instr_i[31:20]};
             end
-            
+
             OPCODE_STYPE: begin
-                imm = {{20{instr[31]}}, instr[31:25], instr[11:7]};
+                imm_o = {{20{instr_i[31]}}, instr_i[31:25], instr_i[11:7]};
             end
-            
+
             OPCODE_BTYPE: begin
-                imm = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
+                imm_o = {{19{instr_i[31]}}, instr_i[31], instr_i[7], instr_i[30:25], instr_i[11:8], 1'b0};
             end
-            
+
             OPCODE_JAL: begin
-                imm = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
+                imm_o = {{11{instr_i[31]}}, instr_i[31], instr_i[19:12], instr_i[20], instr_i[30:21], 1'b0};
             end
-            
+
             OPCODE_LUI,
             OPCODE_AUIPC: begin
-                imm = {instr[31:12], 12'h000};
+                imm_o = {instr_i[31:12], 12'h000};
             end
-            
+
             default: begin
-                imm = 32'h00000000;
+                imm_o = 32'h00000000;
             end
-        endcase       
+        endcase
     end
 
 endmodule
