@@ -1,4 +1,9 @@
 // IF: instruction fetch.
+//
+// The PC register addresses the instruction memory. The memory is synchronous,
+// so the instruction comes back on the next cycle, out of the RAM's own output
+// register, which serves as the IF/ID instruction register (see if_id_reg).
+// A stall holds both the PC and that output register (imem_en_o low).
 module if_stage (
     input  logic        clk_i,
     input  logic        rst_i,
@@ -10,12 +15,10 @@ module if_stage (
 
     // instruction memory (outside the core)
     output logic [31:0] imem_addr_o,
-    input  logic [31:0] imem_rdata_i,
+    output logic        imem_en_o,
 
-    output logic [31:0] instr_o,
     output logic [31:0] pc_o,
-    output logic [31:0] pc_plus_4_o,
-    output logic        is_ebreak_o
+    output logic [31:0] pc_plus_4_o
 );
 
     logic [31:0] pc_w;
@@ -44,10 +47,9 @@ module if_stage (
     );
 
     assign imem_addr_o = pc_w;
-    assign instr_o     = imem_rdata_i;
+    assign imem_en_o   = !pc_stall_i;
 
     assign pc_o        = pc_w;
     assign pc_plus_4_o = pc_plus_4_w;
-    assign is_ebreak_o = (instr_o == 32'h00100073);
 
 endmodule

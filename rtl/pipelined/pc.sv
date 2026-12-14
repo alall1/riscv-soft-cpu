@@ -1,5 +1,7 @@
 // Program counter register (synchronous, active-high reset) with stall.
-module pc (
+module pc #(
+    parameter logic [31:0] RESET_PC = 32'h00000000
+) (
     input  logic        clk_i,
     input  logic        rst_i,
 
@@ -12,7 +14,7 @@ module pc (
 
     always_ff @(posedge clk_i) begin
         if (rst_i)
-            pc_r <= 32'h00000000;
+            pc_r <= RESET_PC;
         else if (!stall_i)
             pc_r <= pc_next_i;
     end

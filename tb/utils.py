@@ -105,18 +105,15 @@ def expect_all(dut: Any, expected: dict[str, int], ctx: str = "") -> None:
 # ---------------------------------------------------------------------------
 # Memory / register-file peeking
 # ---------------------------------------------------------------------------
-def read_bytes(mem: Any, addr: int, n: int) -> bytes:
-    return bytes(int(mem[addr + i].value) for i in range(n))
-
-
 def read_word(mem: Any, addr: int) -> int:
-    """Little-endian 32-bit word from a byte-addressed memory array."""
-    return int.from_bytes(read_bytes(mem, addr, 4), "little")
+    """32-bit word at byte address ``addr`` (word aligned) of a word-wide memory array."""
+    assert addr % 4 == 0, f"unaligned word address 0x{addr:x}"
+    return int(mem[addr >> 2].value)
 
 
-def write_bytes(mem: Any, addr: int, data: Iterable[int]) -> None:
-    for i, b in enumerate(data):
-        mem[addr + i].value = b
+def write_word(mem: Any, addr: int, value: int) -> None:
+    assert addr % 4 == 0, f"unaligned word address 0x{addr:x}"
+    mem[addr >> 2].value = value
 
 
 # ---------------------------------------------------------------------------

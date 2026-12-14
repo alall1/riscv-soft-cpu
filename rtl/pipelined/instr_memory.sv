@@ -1,31 +1,44 @@
-// Word-addressed instruction ROM, loaded from a hex file with $readmemh.
+// Instruction memory: word-wide ROM with one synchronous read port, loaded from
+// a hex file with $readmemh. Written so FPGA synthesis maps it to block RAM.
+//
+// rdata_o is the BRAM output register: it shows the word at the address given
+// on the previous enabled clock edge, and holds while en_i is low. It has no
+// reset (iCE40 block RAM cannot reset its output), so the core must not use it
+// on the first cycle after reset without having asked for it.
+//
+// Addresses wrap at DEPTH words; there is no out-of-range check, because a mux
+// after the RAM would keep its output register from being used.
 module instr_memory #(
-    parameter int    DEPTH        = 64,
+    parameter int    DEPTH        = 64,             // words, power of two
     parameter string PROGRAM_FILE = "program.mem"
 ) (
+    input  logic        clk_i,
+    input  logic        en_i,
     /* verilator lint_off UNUSEDSIGNAL */
-    input  logic [31:0] addr_i,     // byte address (PC); [1:0] ignored (word aligned)
+    input  logic [31:0] addr_i,                     // byte address; [1:0] and bits above DEPTH ignored
     /* verilator lint_on UNUSEDSIGNAL */
-    output logic [31:0] instr_o
+    output logic [31:0] rdata_o
 );
 
     localparam int AW = $clog2(DEPTH);
 
+    (* ram_style = "block", rom_style = "block" *)
     logic [31:0] mem_r [0:DEPTH-1];
+    logic [31:0] rdata_r;
 
     initial begin
         for (int i = 0; i < DEPTH; i++) begin
-            mem_r[i] = 32'h00000013;    // (NOP) addi x0, x0, 0
+            mem_r[i] = 32'h00000013;                // (NOP) addi x0, x0, 0
         end
 
         $readmemh(PROGRAM_FILE, mem_r);
     end
 
-    always_comb begin
-        if (32'(addr_i[31:2]) < DEPTH)  // verifying PC is in-range
-            instr_o = mem_r[addr_i[AW+1:2]];
-        else
-            instr_o = 32'h00000013;     // (NOP) addi x0, x0, 0
+    always_ff @(posedge clk_i) begin
+        if (en_i)
+            rdata_r <= mem_r[addr_i[AW+1:2]];
     end
+
+    assign rdata_o = rdata_r;
 
 endmodule

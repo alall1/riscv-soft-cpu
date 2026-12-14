@@ -38,6 +38,8 @@ TESTS = [
     ("imm_generator", "units.test_imm_generator", BOTH, {}),
     ("instr_memory",  "units.test_instr_memory",  BOTH, {"PROGRAM_FILE": HEX / "instrmem_test.mem"}),
     ("data_memory",   "units.test_data_memory",   BOTH, {}),
+    ("dmem_request",  "units.test_dmem_request",  BOTH, {}),
+    ("load_extend",   "units.test_load_extend",   BOTH, {}),
     ("pc",            "units.test_pc",            BOTH, {}),
     ("reg_file",      "units.test_reg_file",      BOTH, {}),
     ("pc_next_logic", "units.test_pc_next_logic", ("single-cycle",), {}),
@@ -121,7 +123,7 @@ def test_synth_not_pruned(design: str) -> None:
 @pytest.mark.parametrize("design", BOTH)
 def test_synth_harness_keeps_core(design: str) -> None:
     """The timing harness must contain the whole core and nothing it can fold
-    away: its flops are the core's plus 64 input, 1 reset, 102 output and 102
+    away: its flops are the core's plus 64 input, 1 reset, 103 output and 103
     signature flops, and its LUTs at least the core's. On Xilinx the core alone
     must have no I/O buffers (out-of-context area)."""
     sys.path.insert(0, str(REPO / "syn"))
@@ -130,7 +132,23 @@ def test_synth_harness_keeps_core(design: str) -> None:
     core = synth.summary(synth.synthesize(design, "xilinx"))
     harness = synth.summary(synth.synthesize(design, "xilinx", harness=True))
     assert not any(t.endswith("BUF") for t in core["by_type"]), core["by_type"]
-    assert harness["flops"] == core["flops"] + 64 + 1 + 102 + 102, (core, harness)
+    assert harness["flops"] == core["flops"] + 64 + 1 + 103 + 103, (core, harness)
     assert harness["luts"] >= core["luts"], (core, harness)
     assert harness["lutram"] == core["lutram"], (core, harness)
     assert core["logic_depth"] and harness["logic_depth"], (core, harness)
+
+
+@pytest.mark.skipif(not (shutil.which("sv2v") and shutil.which("yosys")), reason="needs sv2v and yosys")
+@pytest.mark.parametrize("target,bram,per_memory", [("xilinx", "RAMB18E1", 1), ("ice40", "SB_RAM40_4K", 2)])
+@pytest.mark.parametrize("design", BOTH)
+def test_synth_memories_are_bram(design: str, target: str, bram: str, per_memory: int) -> None:
+    """In cpu_top both memories must map to block RAM (64x32 is one RAMB18 on
+    Xilinx, two 256x16 SB_RAM40_4K on iCE40), and none of the core's flops may
+    be optimized away now that the program is in the design."""
+    sys.path.insert(0, str(REPO / "syn"))
+    import synth
+
+    system = synth.summary(synth.synthesize(design, target, system=True))
+    core = synth.summary(synth.synthesize(design, target))
+    assert system["by_type"].get(bram, 0) == core["by_type"].get(bram, 0) + 2 * per_memory, system["by_type"]
+    assert system["flops"] == core["flops"], (core, system)

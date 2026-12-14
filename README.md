@@ -55,7 +55,7 @@ The pipelined CPU was built after the single-cycle CPU so that the single-cycle 
 
 <img width="828" height="641" alt="single_cycle_datapath" src="https://github.com/user-attachments/assets/9a2c937d-8083-4d94-ac87-ae8d9345530f" />
 
-The single-cycle CPU executes one full instruction per clock cycle. In this design, the instruction fetch, decode, execute, memory, and writeback operations all occur within one long combinational path between clock edges.
+The single-cycle CPU executes one full instruction per clock cycle, except loads, which take two (see [Memories](#memories-block-ram)). In this design, the instruction fetch, decode, execute, memory, and writeback operations all occur within one long combinational path between clock edges.
 
 ### Main Components
 
@@ -67,8 +67,8 @@ The single-cycle CPU executes one full instruction per clock cycle. In this desi
 
 * **Instruction Memory**
 
-  * Stores the program loaded from a hex memory file.
-  * Uses `$readmemh` during simulation.
+  * Block RAM ROM, loaded from a hex file with `$readmemh` (in simulation and in synthesis).
+  * Synchronous read: the core sends the next PC, and the instruction is in the RAM's output register when the PC gets there.
 
 * **Control Unit**
 
@@ -95,8 +95,8 @@ The single-cycle CPU executes one full instruction per clock cycle. In this desi
 
 * **Data Memory**
 
-  * Byte-addressable memory used for loads and stores.
-  * Supports byte, halfword, and word operations.
+  * Word-wide block RAM with byte write enables; byte addresses, naturally aligned accesses only.
+  * Supports byte, halfword, and word operations: the core places store bytes in their lanes and extracts and extends load bytes itself.
 
 * **Writeback Mux**
 
@@ -121,15 +121,14 @@ For example, while one instruction is in EX, another can be in ID, another can b
 
 ### 1. IF — Instruction Fetch
 
-The IF stage fetches the instruction at the current PC.
+The IF stage sends the current PC to the instruction memory. The memory is synchronous, so the instruction comes back on the next edge into the RAM's output register, which is the IF/ID instruction register.
 
 Responsibilities:
 
-* Read instruction memory.
+* Address instruction memory (and disable it during a stall, so its output holds).
 * Compute `PC + 4`.
 * Select the next PC.
 * Handle redirects from branches and jumps.
-* Detect `ebreak` for simulation halt behavior.
 
 The normal next PC is `PC + 4`. If a branch or jump is taken, the PC is redirected to the target address calculated in the EX stage.
 
@@ -182,16 +181,15 @@ For jump instructions:
 
 ### 4. MEM — Data Memory Access
 
-The MEM stage performs load and store operations.
+The data memory is synchronous, so loads and stores are issued one stage early, from EX, straight from the ALU result (`dmem_request`). Stores are written on the EX/MEM edge. For a load, the RAM's output register holds the word during MEM, where `load_extend` picks the addressed byte or halfword and sign- or zero-extends it into MEM/WB.
 
 Responsibilities:
 
-* Read from data memory for load instructions.
-* Write to data memory for store instructions.
+* Extract and extend load data from the word the memory returned.
 * Pass ALU results forward for non-memory instructions.
 * Preserve writeback control signals for the WB stage.
 
-The data memory is byte-addressable and supports different memory operation types such as:
+The data memory supports these operations (naturally aligned only):
 
 * `lb`
 * `lh`
@@ -681,18 +679,19 @@ Build output goes to `sim_build/` (git-ignored).
 
 ## Core Interface
 
-Both cores have the same ports, so they (and a later forwarding version) can be swapped in the same wrapper and compared fairly. The instruction and data memories are outside `cpu_core`; `cpu_top.sv` connects them for simulation.
+Both cores have the same ports, so they (and a later forwarding version) can be swapped in the same wrapper and compared fairly. The instruction and data memories are outside `cpu_core`; `cpu_top.sv` connects them as block RAMs. Both memory buses are synchronous: data comes back one enabled clock edge after the address.
 
 | Port | Dir | Width | Purpose |
 |------|-----|-------|---------|
 | `clk_i`, `rst_i` | in | 1 | Clock; synchronous active-high reset (clears PC and pipeline registers, not the register file) |
-| `imem_addr_o` | out | 32 | PC (byte address) of the instruction being fetched |
-| `imem_rdata_i` | in | 32 | Instruction at `imem_addr_o` (combinational read) |
-| `dmem_addr_o` | out | 32 | Load/store byte address (ALU result) |
-| `dmem_read_o`, `dmem_write_o` | out | 1 | Load / store strobe |
-| `dmem_op_o` | out | 3 | Access size and signedness (`funct3`: byte/half/word, signed/unsigned) |
-| `dmem_wdata_o` | out | 32 | Store data (`rs2`) |
-| `dmem_rdata_i` | in | 32 | Load data, already sign/zero-extended by the memory |
+| `imem_addr_o` | out | 32 | Byte address of the instruction wanted next cycle (single-cycle: next PC; pipelined: IF's PC) |
+| `imem_en_o` | out | 1 | Instruction read enable; low holds `imem_rdata_i` (load wait / pipeline stall) |
+| `imem_rdata_i` | in | 32 | Instruction from the last enabled edge (the RAM's output register) |
+| `dmem_addr_o` | out | 32 | Load/store byte address (ALU result); the memory uses the word address |
+| `dmem_en_o` | out | 1 | Access enable (load or store) |
+| `dmem_we_o` | out | 4 | Byte write enables, already shifted to the address (all 0 for a load) |
+| `dmem_wdata_o` | out | 32 | Store data, replicated into every byte lane (`sb`: 4 copies, `sh`: 2) |
+| `dmem_rdata_i` | in | 32 | Whole word from the last enabled read; the core extracts and extends |
 | `debug_halt_o` | out | 1 | `ebreak` reached (single-cycle: fetched; pipelined: in WB) |
 
 Why the memories are outside the core: synthesis removes any logic that cannot affect an output. With the program in a constant ROM inside the core and only `debug_halt_o` coming out, Yosys reduced the pipelined core to 26 cells. With the buses as ports, the instruction is an unknown input, so the whole decoder and datapath must be kept, and every register value can reach `dmem_wdata_o`/`dmem_addr_o`.
@@ -704,52 +703,53 @@ For waveform debugging, the internal signals (`id_*_w`, `ex_*_w`, ...) are still
 ## Synthesis
 
 ```bash
-python3 syn/synth.py single-cycle                          # generic gates
-python3 syn/synth.py pipelined --target xilinx             # also: ice40, ecp5
-python3 syn/synth.py pipelined --target ice40 --harness    # netlist for place and route
+python3 syn/synth.py single-cycle                          # cpu_core, generic gates
+python3 syn/synth.py pipelined --target xilinx             # cpu_core; also: ice40, ecp5
+python3 syn/synth.py pipelined --target ice40 --harness    # cpu_core in a 4-pin timing harness
+python3 syn/synth.py pipelined --target xilinx --system    # cpu_top: core + BRAM memories
 ```
 
-The script converts the SystemVerilog with `sv2v` (Yosys' own frontend rejects enum-typed ports and packages), synthesizes `cpu_core` only, and writes the netlist (`.v` and `.json`) and cell statistics to `syn/out/<design>/<target>[-harness]/`.
+The script converts the SystemVerilog with `sv2v` (Yosys' own frontend rejects enum-typed ports and packages), synthesizes the chosen top, and writes the netlist (`.v` and `.json`) and cell statistics to `syn/out/<design>/<target>[-harness|-system]/`. `--system` loads the instruction memory from `--program` (default `tests/hex/checksum_test.mem`).
 
 ### What keeps the core from being optimized away
 
-Nothing extra is needed beyond the memory ports in the [Core Interface](#core-interface). Synthesis keeps a cell only if it can affect an output. With the ports:
+Synthesis keeps a cell only if it can affect an output. Synthesizing `cpu_core` alone, the memory ports do that:
 
 * `imem_rdata_i` is unknown to synthesis, so every opcode, the whole decoder and every control path must be kept. This is the port that matters most: with the program in a constant ROM, Yosys folded the decoder down to the handful of instructions in the test program.
 * `dmem_rdata_i` keeps the load path (extension, writeback mux) alive.
 * `dmem_addr_o` and `dmem_wdata_o` make the ALU result and every register value observable, so the ALU and register file are kept.
 * `imem_addr_o` makes the PC, branch comparison and target adders observable.
-* `dmem_read_o`, `dmem_write_o`, `dmem_op_o` keep the load/store control decode; `debug_halt_o` keeps the `ebreak` path.
+* `imem_en_o`, `dmem_en_o`, `dmem_we_o` keep the stall and load/store control decode; `debug_halt_o` keeps the `ebreak` path.
 
-Checked by comparing flip-flops before and after Yosys' optimization passes: every pipeline register survives in both cores. The only bits that disappear are merged, not lost: `mem_to_reg` is always equal to `mem_read`, so the two share a flop, and the ID/EX `rs1`/`rs2` registers are folded into the register file's read port (they come back as flip-flops on targets whose RAM reads combinationally).
+In `cpu_top` (`--system`) the program is inside the design, but in block RAM, whose contents synthesis does not look through, so nothing is folded either: the flip-flop count of the core is the same alone and in `cpu_top` on every target (checked by a test).
 
 ### Area
 
-Area comes from `cpu_core` alone, out of context (Xilinx runs with `-noiopad`, so I/O buffers are not counted):
-
 | Core | Target | Flip-flops | LUTs | LUT RAM | BRAM | Carry |
 |------|--------|-----------:|-----:|--------:|-----:|------:|
-| Single-cycle | xilinx (7-series) | 32 | 837 | 12 RAM32M | 0 | 44 CARRY4 |
-| Pipelined | xilinx (7-series) | 534 | 1143 | 12 RAM32M | 0 | 44 CARRY4 |
-| Single-cycle | ice40 | 1056 | 2861 | – | 0 | 122 |
-| Pipelined | ice40 | 505 | 1147 | – | 4 SB_RAM40_4K | 122 |
-| Single-cycle | ecp5 | 32 | 2251 | 32 DPR16X4 | 0 | 63 CCU2C |
-| Pipelined | ecp5 | 534 | 1190 | 32 DPR16X4 | 0 | 63 CCU2C |
+| Single-cycle | xilinx (7-series) | 34 | 877 | 12 RAM32M | 0 | 44 CARRY4 |
+| Pipelined | xilinx (7-series) | 469 | 1209 | 12 RAM32M | 0 | 44 CARRY4 |
+| Single-cycle | ice40 | 1058 | 3051 | – | 0 | 122 |
+| Pipelined | ice40 | 440 | 1251 | – | 4 SB_RAM40_4K | 122 |
+| Single-cycle | ecp5 | 34 | 1957 | 32 DPR16X4 | 0 | 63 CCU2C |
+| Pipelined | ecp5 | 469 | 1321 | 32 DPR16X4 | 0 | 63 CCU2C |
 
-The register file has no reset, so it maps to LUT RAM instead of about 990 flip-flops and a 32-to-1 read mux per port; with the reset, the cores were 1056 FF / 1802 LUT and 1558 FF / 2010 LUT on Xilinx. iCE40 has no LUT RAM and its BRAM reads synchronously, so the single-cycle core (which reads the register file combinationally) gets a flip-flop register file there, while the pipelined core absorbs its ID/EX register into BRAM. The `generic` target has no RAM primitives, so it always builds the register file from flip-flops; do not use it for area.
+These are `cpu_core` alone, out of context (Xilinx runs with `-noiopad`, so I/O buffers are not counted). `cpu_top` adds the two memories: 2 RAMB18E1 on Xilinx, 4 SB_RAM40_4K on iCE40, 2 DP16KD on ECP5, and no flip-flops.
+
+The register file has no reset, so it maps to LUT RAM instead of about 990 flip-flops and a 32-to-1 read mux per port. iCE40 has no LUT RAM and its BRAM reads synchronously, so the single-cycle core (which reads the register file combinationally) gets a flip-flop register file there, while the pipelined core absorbs its ID/EX register into BRAM. The `generic` target has no RAM primitives, so it always builds the register file from flip-flops; do not use it for area.
+
+**Treat LUT counts as ±20%.** ABC's results move a lot with small changes: the same single-cycle core is 877 LUTs alone and 1099 inside `cpu_top` on Xilinx, with identical flip-flops, and three equivalent ways of handling its reset came out at 877, 1126 and 1151. Differences between cores smaller than that are not meaningful from Yosys alone; flip-flop and RAM counts are exact.
 
 ### Timing
 
-Yosys has no timing model, so it cannot give Fmax. The script reports a proxy instead: the most LUT levels on any path between flops, BRAMs and ports (a LUT-RAM read counts as one level; carry chains and MUXF7/8 count as zero, so adders are under-weighted). Both cores are 8 levels on Xilinx and ECP5; on iCE40 the single-cycle core is 17 (its flip-flop register file adds a 32-to-1 mux) and the pipelined core 14.
+Yosys has no timing model, so it cannot give Fmax. The script reports a proxy: the most LUT levels on any path between flops, RAMs and ports (a LUT-RAM read counts as one level; carry chains and MUXF7/8 count as zero, so adders are under-weighted). On Xilinx, `cpu_core` is 10 levels single-cycle and 9 pipelined; on iCE40 17 and 14 (the single-cycle core's flip-flop register file adds a 32-to-1 mux).
 
-For a real Fmax, place and route the `--harness` netlist. `syn/timing_harness.sv` wraps the core so that:
+That the single-cycle core is barely deeper than the pipelined one is real, not a bug: block RAMs register both ends of every memory access, so the single-cycle core's longest path is no longer fetch-to-writeback. It is RAM output → decode → register file → ALU → branch compare → next PC → RAM address, which is roughly the pipelined ID+EX path. What the LUT count misses is that it starts at a BRAM clock-to-out and ends at a BRAM address setup, both slower than a flip-flop's, so expect the single-cycle Fmax to come out lower than the depth suggests.
 
-* every core input comes from a flop and every core output goes into a flop, so every path through the core is register to register and Fmax is the core's own, not a function of I/O constraints;
-* the 64 input bits are filled from a shift register on one pin and the 102 output bits are folded into a rotating signature register read out on one pin, so the design needs 4 pins (`clk_i`, `rst_i`, `scan_i`, `scan_o`) instead of about 170, and synthesis still cannot remove any core logic.
+For a real Fmax, place and route either:
 
-The harness adds 269 flip-flops and about 100 LUTs (the signature XORs), so take area from the core alone. The core is kept as its own module while the harness is synthesized, so the harness flops cannot be absorbed into it.
-
-Limit of both numbers: the memories are outside the core, so their read time is not in any path. That is close to right for the pipelined core, where each memory read has its own stage. For the single-cycle core it is not: its real critical path is PC → instruction memory → decode → register file → ALU → data memory → register file, and here it is cut into pieces at the memory ports. That is why the single-cycle core shows the same depth as the pipelined one on Xilinx, and its measured Fmax will be optimistic by roughly two memory reads. A fair single-cycle vs pipelined Fmax comparison needs the memories in the measured design.
+* `--system`: the whole `cpu_top` with BRAMs and 3 pins (`clk_i`, `rst_i`, `debug_halt_o`). This includes the BRAM timing and is the fair single-cycle vs pipelined comparison.
+* `--harness`: `syn/timing_harness.sv` around `cpu_core`. Every core input comes from a flop and every core output goes into a flop, so every path is register to register. The 64 input bits are filled from a shift register on one pin and the 103 output bits are folded into a rotating signature register read out on one pin, so it needs 4 pins (`clk_i`, `rst_i`, `scan_i`, `scan_o`) and synthesis still cannot remove any core logic. Use it to time the core without the RAMs' clock-to-out and setup. It adds 271 flip-flops and about 100 LUTs, so take area from the core alone.
 
 ---
 
@@ -763,11 +763,18 @@ This keeps the ID stage simpler, but it means taken branches require flushing yo
 
 ---
 
-### Byte-Addressable Data Memory
+### Memories: Block RAM
 
-The data memory is byte-addressable rather than word-indexed.
+Both memories are written so FPGA synthesis maps them to block RAM: one synchronous port each, word-wide, with byte write enables on the data memory, and the program loaded from a file. `syn/synth.py --system` checks this; the 64-word memories become one RAMB18E1 each on Xilinx, two SB_RAM40_4K each on iCE40, and one DP16KD each on ECP5.
 
-This better matches RV32I behavior and allows support for byte, halfword, and word loads/stores.
+A block RAM gives its data one edge after the address. How each core absorbs that:
+
+* **Pipelined:** no cycle cost. The instruction memory's output register is the IF/ID instruction register (an invalid slot after a flush or reset reads as a NOP through a valid bit, since the RAM's output cannot be reset). Loads and stores are issued from EX, so load data is ready in MEM. Cycle counts are unchanged on every program.
+* **Single-cycle:** the instruction memory is addressed with the *next* PC, so one instruction per cycle is kept, but the whole next-PC computation (decode, register read, ALU, branch compare) now ends at a RAM address input instead of the PC register. The data memory cannot return a load in the same cycle, so **loads take two cycles**: the first sends the address and holds the PC, the second writes the data back. The PC resets to -4 and the first cycle after reset is a NOP, because the RAM was fetching address 0 during reset. Each program therefore takes one cycle more, plus one per executed load (`checksum_test` 98 to 106 cycles, `loadstore_test` 21 to 29).
+
+The alternatives for the single-cycle core were a 2-cycle fetch/execute (CPI 2 for everything) or clocking the data memory on the falling edge (CPI 1, but half a clock for the load path, which the Fmax would pay). The two-cycle load is the cheapest in cycles and keeps one clock edge, so Fmax and cycle counts can be compared directly.
+
+Misaligned loads and stores (a halfword on an odd address, a word not on a multiple of 4) are not supported: they are not trapped, they touch the wrong bytes. Simulation stops with an error when one is issued, and the reference model raises. None of the test programs do this, and compiled C does not unless it uses packed structs or casts pointers.
 
 ---
 

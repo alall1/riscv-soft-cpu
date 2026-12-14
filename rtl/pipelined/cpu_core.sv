@@ -4,24 +4,32 @@
 //
 // Instruction and data memories live outside the core (see cpu_top.sv) and are
 // reached through the imem_* / dmem_* ports, so that synthesizing cpu_core alone
-// gives the real area/timing of the core. Both memories are read combinationally.
+// gives the real area/timing of the core. Both memories are synchronous (block
+// RAM): a read returns its data on the clock edge after the request.
+//
+//   * Instruction memory: addressed by the PC register in IF. Its output register
+//     is the IF/ID instruction register, so the instruction arrives in ID.
+//   * Data memory: loads and stores are issued from EX, straight from the ALU
+//     result. The memory's output register stands in for the EX/MEM register,
+//     so load data is available in MEM, where it is extracted and extended and
+//     then enters MEM/WB as before. Stores are written on the same edge.
 module cpu_core
     import cpu_defs_pkg::*;
 (
     input  logic        clk_i,
     input  logic        rst_i,
 
-    // instruction memory (IF stage)
+    // instruction memory (synchronous read, issued from IF)
     output logic [31:0] imem_addr_o,    // byte address (PC)
-    input  logic [31:0] imem_rdata_i,   // instruction at imem_addr_o
+    output logic        imem_en_o,      // read enable; low holds imem_rdata_i
+    input  logic [31:0] imem_rdata_i,   // word at imem_addr_o from the last enabled edge
 
-    // data memory (MEM stage)
+    // data memory (synchronous, issued from EX)
     output logic [31:0] dmem_addr_o,    // byte address
-    output logic        dmem_read_o,
-    output logic        dmem_write_o,
-    output mem_op_t     dmem_op_o,      // access size / signedness (funct3)
-    output logic [31:0] dmem_wdata_o,
-    input  logic [31:0] dmem_rdata_i,   // sign/zero-extended load data
+    output logic        dmem_en_o,      // access enable (load or store)
+    output logic [3:0]  dmem_we_o,      // byte write enables (0 for a load)
+    output logic [31:0] dmem_wdata_o,   // store data, in its byte lanes
+    input  logic [31:0] dmem_rdata_i,   // whole word at dmem_addr_o from the last enabled edge
 
     output logic        debug_halt_o    // ebreak reached WB
 );
@@ -37,10 +45,8 @@ module cpu_core
     // ------------------------------------------------------------------
     // IF
     // ------------------------------------------------------------------
-    logic [31:0] if_instr_w;
     logic [31:0] if_pc_w;
     logic [31:0] if_pc_plus_4_w;
-    logic        if_is_ebreak_w;
 
     // ------------------------------------------------------------------
     // ID
@@ -105,14 +111,11 @@ module cpu_core
     // MEM
     // ------------------------------------------------------------------
     logic [31:0] mem_alu_result_w;
-    logic [31:0] mem_store_data_w;
     logic [31:0] mem_pc_plus_4_w;
     logic [4:0]  mem_rd_addr_w;
     logic        mem_is_ebreak_w;
 
     logic        mem_reg_write_w;
-    logic        mem_mem_read_w;
-    logic        mem_mem_write_w;
     logic        mem_mem_to_reg_w;
     logic        mem_jump_write_w;
     mem_op_t     mem_mem_op_w;
@@ -144,11 +147,9 @@ module cpu_core
         .redirect_target_i (ex_redirect_target_w),
         .redirect_taken_i  (ex_redirect_taken_w),
         .imem_addr_o       (imem_addr_o),
-        .imem_rdata_i      (imem_rdata_i),
-        .instr_o           (if_instr_w),
+        .imem_en_o         (imem_en_o),
         .pc_o              (if_pc_w),
-        .pc_plus_4_o       (if_pc_plus_4_w),
-        .is_ebreak_o       (if_is_ebreak_w)
+        .pc_plus_4_o       (if_pc_plus_4_w)
     );
 
     if_id_reg u_if_id_reg (
@@ -156,15 +157,15 @@ module cpu_core
         .rst_i          (rst_i),
         .flush_i        (if_id_flush_w),
         .stall_i        (if_id_stall_w),
-        .if_instr_i     (if_instr_w),
         .if_pc_i        (if_pc_w),
         .if_pc_plus_4_i (if_pc_plus_4_w),
-        .if_is_ebreak_i (if_is_ebreak_w),
+        .imem_rdata_i   (imem_rdata_i),
         .id_instr_o     (id_instr_w),
         .id_pc_o        (id_pc_w),
-        .id_pc_plus_4_o (id_pc_plus_4_w),
-        .id_is_ebreak_o (id_is_ebreak_w)
+        .id_pc_plus_4_o (id_pc_plus_4_w)
     );
+
+    assign id_is_ebreak_w = (id_instr_w == 32'h00100073);
 
     // ==================================================================
     // ID
@@ -264,32 +265,40 @@ module cpu_core
         .redirect_taken_o  (ex_redirect_taken_w)
     );
 
+    // data memory request: issued here so the data is back in MEM
+    dmem_request u_dmem_request (
+        .clk_i        (clk_i),
+        .addr_i       (ex_alu_result_w),
+        .store_data_i (ex_rs2_data_w),
+        .mem_read_i   (ex_mem_read_w),
+        .mem_write_i  (ex_mem_write_w),
+        .mem_op_i     (ex_mem_op_w),
+        .dmem_addr_o  (dmem_addr_o),
+        .dmem_en_o    (dmem_en_o),
+        .dmem_we_o    (dmem_we_o),
+        .dmem_wdata_o (dmem_wdata_o)
+    );
+
     ex_mem_reg u_ex_mem_reg (
         .clk_i            (clk_i),
         .rst_i            (rst_i),
 
         .ex_alu_result_i  (ex_alu_result_w),
-        .ex_store_data_i  (ex_rs2_data_w),
         .ex_pc_plus_4_i   (ex_pc_plus_4_w),
         .ex_rd_addr_i     (ex_rd_addr_w),
         .ex_is_ebreak_i   (ex_is_ebreak_w),
 
         .mem_alu_result_o (mem_alu_result_w),
-        .mem_store_data_o (mem_store_data_w),
         .mem_pc_plus_4_o  (mem_pc_plus_4_w),
         .mem_rd_addr_o    (mem_rd_addr_w),
         .mem_is_ebreak_o  (mem_is_ebreak_w),
 
         .ex_reg_write_i   (ex_reg_write_w),
-        .ex_mem_read_i    (ex_mem_read_w),
-        .ex_mem_write_i   (ex_mem_write_w),
         .ex_mem_to_reg_i  (ex_mem_to_reg_w),
         .ex_jump_write_i  (ex_jump_write_w),
         .ex_mem_op_i      (ex_mem_op_w),
 
         .mem_reg_write_o  (mem_reg_write_w),
-        .mem_mem_read_o   (mem_mem_read_w),
-        .mem_mem_write_o  (mem_mem_write_w),
         .mem_mem_to_reg_o (mem_mem_to_reg_w),
         .mem_jump_write_o (mem_jump_write_w),
         .mem_mem_op_o     (mem_mem_op_w)
@@ -298,19 +307,13 @@ module cpu_core
     // ==================================================================
     // MEM
     // ==================================================================
-    mem_stage u_mem_stage (
-        .alu_result_i (mem_alu_result_w),
-        .store_data_i (mem_store_data_w),
-        .mem_read_i   (mem_mem_read_w),
-        .mem_write_i  (mem_mem_write_w),
-        .mem_op_i     (mem_mem_op_w),
-        .read_data_o  (mem_read_data_w),
-        .dmem_addr_o  (dmem_addr_o),
-        .dmem_read_o  (dmem_read_o),
-        .dmem_write_o (dmem_write_o),
-        .dmem_op_o    (dmem_op_o),
-        .dmem_wdata_o (dmem_wdata_o),
-        .dmem_rdata_i (dmem_rdata_i)
+    // the memory's output register holds the loaded word; pick and extend the
+    // addressed byte/half (the address and op come from EX/MEM)
+    load_extend u_load_extend (
+        .rdata_i  (dmem_rdata_i),
+        .offset_i (mem_alu_result_w[1:0]),
+        .mem_op_i (mem_mem_op_w),
+        .data_o   (mem_read_data_w)
     );
 
     mem_wb_reg u_mem_wb_reg (

@@ -5,6 +5,7 @@
     python3 syn/synth.py single-cycle --target xilinx
     python3 syn/synth.py pipelined --target ice40 --json
     python3 syn/synth.py pipelined --target ice40 --harness   # for place and route
+    python3 syn/synth.py pipelined --target xilinx --system   # cpu_top: core + BRAM memories
 
 The SystemVerilog is first converted with sv2v, because Yosys' own frontend
 does not accept enum-typed ports or packages. Only cpu_core is synthesized;
@@ -21,7 +22,11 @@ proxy for comparing cores, not an Fmax. For Fmax, place and route the
 --harness netlist (syn/timing_harness.sv), which registers every core port and
 needs only four pins.
 
-Outputs go to syn/out/<design>/<target>[-harness]/ (git-ignored): the sv2v
+System: --system synthesizes cpu_top, the core with its instruction and data
+memories as block RAM (the program comes from --program, default the
+checksum test), and reports whether both memories mapped to BRAM.
+
+Outputs go to syn/out/<design>/<target>[-harness|-system]/ (git-ignored): the sv2v
 output, the Yosys log, the netlist (.v and .json), and stat.txt / stat.json.
 """
 
@@ -48,6 +53,7 @@ TARGETS = {
 # Files that are not part of the core (they live in cpu_top, the simulation wrapper).
 NOT_CORE = {"cpu_top.sv", "instr_memory.sv", "data_memory.sv"}
 HARNESS = REPO / "syn" / "timing_harness.sv"
+DEFAULT_PROGRAM = REPO / "tests" / "hex" / "checksum_test.mem"
 
 # Cell classes for the summary and the logic-depth walk, by cell-type prefix.
 FLOP_PREFIXES = ("FD", "SB_DFF", "TRELLIS_FF", "$_DFF", "$_SDFF", "$_DFFE", "$_SDFFE", "$_SDFFCE")
@@ -65,26 +71,40 @@ def core_sources(design: str) -> list[Path]:
     return [pkg] + sorted(p for p in d.glob("*.sv") if p != pkg and p.name not in NOT_CORE)
 
 
-def out_dir(design: str, target: str, harness: bool = False) -> Path:
-    return REPO / "syn" / "out" / design / (target + ("-harness" if harness else ""))
+def system_sources(design: str) -> list[Path]:
+    d = REPO / "rtl" / design
+    pkg = d / "cpu_defs_pkg.sv"
+    return [pkg] + sorted(p for p in d.glob("*.sv") if p != pkg)
 
 
-def synthesize(design: str, target: str = "generic", harness: bool = False) -> dict:
+def out_dir(design: str, target: str, mode: str = "core") -> Path:
+    return REPO / "syn" / "out" / design / (target + ("" if mode == "core" else f"-{mode}"))
+
+
+def synthesize(design: str, target: str = "generic", harness: bool = False,
+               system: bool = False, program: Path = DEFAULT_PROGRAM) -> dict:
+    """Synthesize cpu_core (default), timing_harness (harness) or cpu_top (system)."""
+    if harness and system:
+        raise ValueError("choose one of harness and system")
     for tool in ("sv2v", "yosys"):
         if shutil.which(tool) is None:
             raise FileNotFoundError(f"{tool} not found on PATH")
 
-    out = out_dir(design, target, harness)
+    mode = "harness" if harness else "system" if system else "core"
+    out = out_dir(design, target, mode)
     out.mkdir(parents=True, exist_ok=True)
-    top = "timing_harness" if harness else "cpu_core"
-    sources = core_sources(design) + ([HARNESS] if harness else [])
+    top = {"core": "cpu_core", "harness": "timing_harness", "system": "cpu_top"}[mode]
+    sources = {"core": core_sources(design), "harness": core_sources(design) + [HARNESS],
+               "system": system_sources(design)}[mode]
 
     verilog = out / f"{top}.v"
     with verilog.open("w") as f:
         subprocess.run(["sv2v", *map(str, sources)], stdout=f, check=True)
 
     script = "; ".join([
-        f"read_verilog {verilog}",
+        # system: defer elaboration so the program file is set before $readmemh runs
+        f"read_verilog -defer {verilog}" if system else f"read_verilog {verilog}",
+        *([f'chparam -set PROGRAM_FILE "{Path(program).resolve()}" cpu_top'] if system else []),
         TARGETS[target].format(top=top),
         # the harness keeps the core as its own module during synthesis; merge it
         # afterwards so the stats and the depth walk see one netlist
@@ -185,15 +205,20 @@ def main() -> int:
     ap.add_argument("design", choices=DESIGNS)
     ap.add_argument("--target", choices=TARGETS, default="generic")
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
-    ap.add_argument("--harness", action="store_true",
-                    help="synthesize syn/timing_harness.sv around the core (for place and route, not area)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--harness", action="store_true",
+                      help="synthesize syn/timing_harness.sv around the core (for place and route, not area)")
+    mode.add_argument("--system", action="store_true",
+                      help="synthesize cpu_top: the core plus both memories as block RAM")
+    ap.add_argument("--program", type=Path, default=DEFAULT_PROGRAM,
+                    help="instruction memory contents for --system (hex, one word per line)")
     args = ap.parse_args()
 
-    s = summary(synthesize(args.design, args.target, args.harness))
+    s = summary(synthesize(args.design, args.target, args.harness, args.system, args.program))
     if args.json:
         print(json.dumps(s, indent=2))
     else:
-        name = args.design + (" in timing_harness" if args.harness else "")
+        name = args.design + (" in timing_harness" if args.harness else " in cpu_top" if args.system else "")
         print(f"{name} ({args.target}): {s['cells']} cells, {s['flops']} flip-flops, "
               f"{s['luts']} LUTs, {s['lutram']} LUT-RAM, {s['bram']} BRAM, {s['carry']} carry")
         if s["logic_depth"] is not None:

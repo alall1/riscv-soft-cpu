@@ -123,6 +123,8 @@ class RV32ISim:
     def _check(self, addr: int, size: int) -> None:
         if addr < 0 or addr + size > len(self.dmem):
             raise IndexError(f"data access 0x{addr:08x}+{size} outside {len(self.dmem)}-byte RAM")
+        if addr % size:
+            raise ValueError(f"misaligned {size}-byte access at 0x{addr:08x}: the cores do not support it")
 
     def load(self, addr: int, size: int, signed: bool) -> int:
         self._check(addr, size)

@@ -1,128 +1,77 @@
+"""data_memory: word-wide block RAM, byte write enables, one synchronous port (read or write)."""
+
+import random
+
 import cocotb
 
-from models import DEFS as D
-from utils import drive, expect, read_bytes, settle, start_clock, tick, write_bytes
+from utils import drive, expect, read_word, settle, start_clock, tick, write_word
+
+DEPTH = 64
+
+
+async def access(dut, addr, en=1, we=0, wdata=0):
+    drive(dut, en_i=en, we_i=we, addr_i=addr, wdata_i=wdata)
+    await tick(dut.clk_i)
+    drive(dut, en_i=0, we_i=0)
 
 
 @cocotb.test()
-async def loads_and_stores(dut):
+async def byte_enables_and_sync_read(dut):
     start_clock(dut.clk_i)
+    drive(dut, en_i=0, we_i=0, addr_i=0, wdata_i=0)
     await settle()
-    write_bytes(dut.mem_r, 0, [0xFF, 0xBB, 0xAA, 0xEE])
-    drive(dut, mem_read_i=0, mem_write_i=0, mem_op_i=D.MEM_BYTE, addr_i=2, wdata_i=0xA000_AF0F)
-    await tick(dut.clk_i)
+    write_word(dut.mem_r, 8, 0xEEAA_BBFF)
 
-    # loads (combinational read)
-    dut.mem_read_i.value = 1
-    for op, addr, exp, name in [
-        (D.MEM_BYTE,   2, 0xFFFF_FFAA, "lb"),
-        (D.MEM_BYTE_U, 2, 0x0000_00AA, "lbu"),
-        (D.MEM_HALF,   2, 0xFFFF_EEAA, "lh"),
-        (D.MEM_HALF_U, 2, 0x0000_EEAA, "lhu"),
-        (D.MEM_WORD,   0, 0xEEAA_BBFF, "lw"),
-    ]:
-        drive(dut, mem_op_i=op, addr_i=addr)
-        await settle()
-        expect(dut.rdata_o, exp, ctx=name)
-
-    # read data is zero when mem_read_i is low
-    dut.mem_read_i.value = 0
+    # read: data appears only after the clock edge
+    drive(dut, en_i=1, addr_i=8)
     await settle()
-    expect(dut.rdata_o, 0, ctx="mem_read_i=0")
+    expect(dut.rdata_o, 0, ctx="no data before the edge")
+    await access(dut, 8)
+    expect(dut.rdata_o, 0xEEAA_BBFF, ctx="read after edge")
 
-    # stores (synchronous write)
-    dut.mem_write_i.value = 1
-    for op, addr, exp_bytes, name in [
-        (D.MEM_BYTE, 2, {2: 0x0F}, "sb"),
-        (D.MEM_HALF, 2, {2: 0x0F, 3: 0xAF}, "sh"),
-        (D.MEM_WORD, 0, {0: 0x0F, 1: 0xAF, 2: 0x00, 3: 0xA0}, "sw"),
-    ]:
-        drive(dut, mem_op_i=op, addr_i=addr)
-        await tick(dut.clk_i)
-        mem = read_bytes(dut.mem_r, 0, 4)
-        for a, b in exp_bytes.items():
-            expect(mem[a], b, what=f"mem[{a}]", ctx=name)
+    # each byte enable writes only its lane
+    for lane in range(4):
+        await access(dut, 8, we=1 << lane, wdata=0x1122_3344)
+    expect(read_word(dut.mem_r, 8), 0x1122_3344, what="mem[8]", ctx="four single-byte writes")
 
+    await access(dut, 8, we=0b0011, wdata=0xAAAA_5555)
+    expect(read_word(dut.mem_r, 8), 0x1122_5555, what="mem[8]", ctx="low half")
+    await access(dut, 8, we=0b1100, wdata=0x6666_AAAA)
+    expect(read_word(dut.mem_r, 8), 0x6666_5555, what="mem[8]", ctx="high half")
 
-# Moved from the pipelined mem_stage test (the memory now lives outside the core).
-BYTE, HALF, WORD, BYTE_U, HALF_U = D.MEM_BYTE, D.MEM_HALF, D.MEM_WORD, D.MEM_BYTE_U, D.MEM_HALF_U
+    # a write does not touch the read data
+    await access(dut, 8)
+    expect(dut.rdata_o, 0x6666_5555, ctx="read")
+    await access(dut, 8, we=0b1111, wdata=0xDEAD_BEEF)
+    expect(dut.rdata_o, 0x6666_5555, ctx="rdata_o holds across a write")
+    expect(read_word(dut.mem_r, 8), 0xDEAD_BEEF, what="mem[8]", ctx="word write")
 
+    # en_i low: no write, output holds
+    drive(dut, en_i=0, we_i=0b1111, addr_i=12, wdata_i=0x0BAD_0BAD)
+    await tick(dut.clk_i, 2)
+    expect(read_word(dut.mem_r, 12), 0, what="mem[12]", ctx="write with en_i low")
+    expect(dut.rdata_o, 0x6666_5555, ctx="output holds with en_i low")
 
-async def write_mem(dut, addr, data, op):
-    drive(dut, addr_i=addr, wdata_i=data, mem_op_i=op, mem_read_i=0, mem_write_i=1)
-    await tick(dut.clk_i)
-    dut.mem_write_i.value = 0
-
-
-async def read_mem(dut, addr, op, expected):
-    drive(dut, addr_i=addr, wdata_i=0, mem_op_i=op, mem_read_i=1, mem_write_i=0)
-    await settle()
-    expect(dut.rdata_o, expected, ctx=f"read addr={addr} op={op}")
-    dut.mem_read_i.value = 0
-
-
-def check_bytes(dut, addr, expected: bytes):
-    actual = read_bytes(dut.mem_r, addr, len(expected))
-    assert actual == expected, f"mem[{addr}:{addr + len(expected)}]={actual.hex()} expected={expected.hex()}"
+    # address bits [1:0] are ignored (word access)
+    await access(dut, 8 + 3)
+    expect(dut.rdata_o, 0xDEAD_BEEF, ctx="addr 11 reads word 8")
 
 
 @cocotb.test()
-async def mixed_sizes_and_offsets(dut):
+async def random_against_model(dut):
     start_clock(dut.clk_i)
-    drive(dut, addr_i=0, wdata_i=0, mem_read_i=0, mem_write_i=0, mem_op_i=WORD)
-    await settle(10)
-
-    await write_mem(dut, 0, 0x1234_5678, WORD)
-    check_bytes(dut, 0, bytes([0x78, 0x56, 0x34, 0x12]))
-    await read_mem(dut, 0, WORD, 0x1234_5678)
-    await read_mem(dut, 0, BYTE, 0x0000_0078)
-    await read_mem(dut, 0, BYTE_U, 0x0000_0078)
-    await read_mem(dut, 1, HALF, 0x0000_3456)
-    await read_mem(dut, 1, HALF_U, 0x0000_3456)
-
-    await write_mem(dut, 8, 0xFFFF_FF80, BYTE)
-    check_bytes(dut, 8, bytes([0x80]))
-    await read_mem(dut, 8, BYTE, 0xFFFF_FF80)
-    await read_mem(dut, 8, BYTE_U, 0x0000_0080)
-
-    await write_mem(dut, 12, 0x0000_FF80, HALF)
-    check_bytes(dut, 12, bytes([0x80, 0xFF]))
-    await read_mem(dut, 12, HALF, 0xFFFF_FF80)
-    await read_mem(dut, 12, HALF_U, 0x0000_FF80)
-
-    await write_mem(dut, 16, 0x0000_7F80, HALF)
-    check_bytes(dut, 16, bytes([0x80, 0x7F]))
-    await read_mem(dut, 16, HALF, 0x0000_7F80)
-    await read_mem(dut, 16, HALF_U, 0x0000_7F80)
-
-    await write_mem(dut, 20, 0xDEAD_BEEF, WORD)
-    await read_mem(dut, 20, WORD, 0xDEAD_BEEF)
-    await read_mem(dut, 20, BYTE, 0xFFFF_FFEF)
-    await read_mem(dut, 20, BYTE_U, 0x0000_00EF)
-    await read_mem(dut, 22, HALF, 0xFFFF_DEAD)
-    await read_mem(dut, 22, HALF_U, 0x0000_DEAD)
-
-    await write_mem(dut, 20, 0x0000_00AA, BYTE)
-    check_bytes(dut, 20, bytes([0xAA, 0xBE, 0xAD, 0xDE]))
-    await read_mem(dut, 20, WORD, 0xDEAD_BEAA)
-
-    await write_mem(dut, 24, 0x1122_3344, WORD)
-    await read_mem(dut, 24, WORD, 0x1122_3344)
-
-    # mem_write_i low: no write even with data and address driven across an edge
-    drive(dut, addr_i=24, wdata_i=0xAABB_CCDD, mem_op_i=WORD, mem_read_i=0, mem_write_i=0)
-    await tick(dut.clk_i)
-    await read_mem(dut, 24, WORD, 0x1122_3344)
-
-    await write_mem(dut, 28, 0x0000_1234, HALF)
-    await read_mem(dut, 28, WORD, 0x0000_1234)
-
-    await write_mem(dut, 30, 0x0000_ABCD, HALF)
-    check_bytes(dut, 28, bytes([0x34, 0x12, 0xCD, 0xAB]))
-    await read_mem(dut, 28, WORD, 0xABCD_1234)
-
-    await write_mem(dut, 36, 0x0102_0304, WORD)
-    await read_mem(dut, 36, WORD, 0x0102_0304)
-    await read_mem(dut, 37, BYTE, 0x0000_0003)
-    await read_mem(dut, 38, BYTE, 0x0000_0002)
-    await read_mem(dut, 39, BYTE, 0x0000_0001)
+    rng = random.Random(1)
+    model = [0] * DEPTH
+    for i in range(DEPTH):
+        write_word(dut.mem_r, 4 * i, 0)
+    last_read = None
+    for _ in range(500):
+        addr, we, wdata = 4 * rng.randrange(DEPTH), rng.randrange(16), rng.getrandbits(32)
+        mask = sum(0xFF << (8 * b) for b in range(4) if we >> b & 1)
+        if we == 0:
+            last_read = model[addr >> 2]
+        model[addr >> 2] = (model[addr >> 2] & ~mask) | (wdata & mask)
+        await access(dut, addr, we=we, wdata=wdata)
+        if last_read is not None:
+            expect(dut.rdata_o, last_read, ctx=f"addr={addr} we={we:04b}")
+        expect(read_word(dut.mem_r, addr), model[addr >> 2], what=f"mem[{addr}]")
