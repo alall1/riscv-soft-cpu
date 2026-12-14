@@ -185,3 +185,42 @@ def test_hex_matches_asm() -> None:
         mem = HEX / f"{src.stem}.mem"
         expected = "".join(line.strip().lower() + "\n" for line in mem.read_text().splitlines() if line.strip())
         assert to_mem(assemble(src.read_text())) == expected, f"{mem.name} does not match {src.name}"
+
+
+@pytest.mark.parametrize("program", ("fwd_loop_test", "checksum_test", "loadstore_test"))
+@pytest.mark.parametrize("design", CORES)
+def test_board_top(design: str, program: str) -> None:
+    """The iCEBreaker top (rtl/board/icebreaker_top.sv), with the expected
+    cycle count and store signature from the reference model as for a
+    bitstream, must report every run as passing over its UART. A slow clock
+    divider (10 clocks per UART bit) and a short power-on wait keep it fast."""
+    sys.path.insert(0, str(REPO / "syn"))
+    import board
+
+    exp = board.expected(design, HEX / f"{program}.mem")
+    cpb = 10
+    build_dir = BUILD / design / f"icebreaker_top-{program}"
+    params = {
+        "PROGRAM_FILE": sv_param(HEX / f"{program}.mem"),
+        "CLK_HZ": 115_200 * cpb, "BAUD": 115_200, "POR_BITS": 3, "REPORT_CLKS": 3000,
+        "FORWARDING": VARIANTS[design][1].get("FORWARDING", 0),
+        "EXP_CYCLES": exp["cycles"], "EXP_SIG": exp["signature"],
+    }
+    runner = get_runner("verilator")
+    runner.build(
+        sources=board.sources(design),
+        hdl_toplevel="icebreaker_top",
+        build_dir=build_dir,
+        parameters={k: str(v) for k, v in params.items()},
+        defines={d: 1 for d in board.defines(design)},
+        build_args=["-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDPARAM"],
+        timescale=("1ns", "1ps"),
+    )
+    runner.test(
+        hdl_toplevel="icebreaker_top",
+        test_module="fpga.test_icebreaker_top",
+        build_dir=build_dir,
+        test_dir=build_dir,
+        extra_env={"DESIGN": design, "PYTHONPATH": str(TB_DIR), "EXP_CYCLES": str(exp["cycles"]),
+                   "EXP_SIG": str(exp["signature"]), "CLKS_PER_BIT": str(cpb)},
+    )
