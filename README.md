@@ -313,10 +313,13 @@ Important inputs include:
 
   * `ex_rd_addr_i`
   * `ex_reg_write_i`
+  * `ex_mem_read_i` (forwarding build: only a load in EX causes a stall)
   * `mem_rd_addr_i`
   * `mem_reg_write_i`
   * `wb_rd_addr_i`
   * `wb_reg_write_i`
+
+The `FORWARDING` parameter selects the stall rules: this section describes the stalling build (`FORWARDING = 0`); see [Forwarding](#forwarding-pipelined-fwd) for the other.
 
 ### Hazard Unit Outputs
 
