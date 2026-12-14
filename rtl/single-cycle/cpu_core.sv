@@ -1,18 +1,27 @@
 // Single-cycle RV32I core.
+//
+// Instruction and data memories live outside the core (see cpu_top.sv) and are
+// reached through the imem_* / dmem_* ports, so that synthesizing cpu_core alone
+// gives the real area/timing of the core. Both memories are read combinationally.
 module cpu_core
     import cpu_defs_pkg::*;
-#(
-    parameter string PROGRAM_FILE = "program_file.mem"
-) (
+(
     input  logic        clk_i,
     input  logic        rst_i,
 
-    output logic [31:0] debug_instr_o,
-    output logic [31:0] debug_alu_o,
-    output logic [31:0] debug_writeback_o,
-    output logic [31:0] debug_pc_o,
-    output logic [4:0]  debug_rd_o,
-    output logic        debug_halt_o
+    // instruction memory
+    output logic [31:0] imem_addr_o,    // byte address (PC)
+    input  logic [31:0] imem_rdata_i,   // instruction at imem_addr_o
+
+    // data memory
+    output logic [31:0] dmem_addr_o,    // byte address
+    output logic        dmem_read_o,
+    output logic        dmem_write_o,
+    output mem_op_t     dmem_op_o,      // access size / signedness (funct3)
+    output logic [31:0] dmem_wdata_o,
+    input  logic [31:0] dmem_rdata_i,   // sign/zero-extended load data
+
+    output logic        debug_halt_o    // ebreak reached
 );
 
     // datapath
@@ -47,12 +56,7 @@ module cpu_core
     alu_ctrl_t   alu_ctrl_w;
     mem_op_t     mem_op_w;
 
-    assign debug_instr_o     = instr_w;
-    assign debug_alu_o       = alu_result_w;
-    assign debug_writeback_o = rd_wdata_w;
-    assign debug_pc_o        = pc_w;
-    assign debug_rd_o        = instr_w[11:7];
-    assign debug_halt_o      = (instr_w == 32'h00100073);   // stop simulation @ ebreak
+    assign debug_halt_o = (instr_w == 32'h00100073);   // stop simulation @ ebreak
 
     // program counter
     pc u_pc (
@@ -87,12 +91,9 @@ module cpu_core
         .pc_next_o     (pc_next_w)
     );
 
-    instr_memory #(
-        .PROGRAM_FILE (PROGRAM_FILE)
-    ) u_instr_mem (
-        .addr_i  (pc_w),
-        .instr_o (instr_w)
-    );
+    // instruction fetch
+    assign imem_addr_o = pc_w;
+    assign instr_w     = imem_rdata_i;
 
     control_unit u_control_unit (
         .opcode_i      (instr_w[6:0]),
@@ -159,15 +160,13 @@ module cpu_core
 
     assign mem_op_w = mem_op_t'(instr_w[14:12]);
 
-    data_memory u_data_mem (
-        .clk_i       (clk_i),
-        .mem_read_i  (mem_read_w),
-        .mem_write_i (mem_write_w),
-        .mem_op_i    (mem_op_w),
-        .addr_i      (alu_result_w),
-        .wdata_i     (rs2_data_w),
-        .rdata_o     (mem_rdata_w)
-    );
+    // data memory access
+    assign dmem_addr_o  = alu_result_w;
+    assign dmem_read_o  = mem_read_w;
+    assign dmem_write_o = mem_write_w;
+    assign dmem_op_o    = mem_op_w;
+    assign dmem_wdata_o = rs2_data_w;
+    assign mem_rdata_w  = dmem_rdata_i;
 
     // writeback: ALU result or load data
     mux32 u_mem_to_reg_mux (

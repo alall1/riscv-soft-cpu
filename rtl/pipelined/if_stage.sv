@@ -1,7 +1,5 @@
 // IF: instruction fetch.
-module if_stage #(
-    parameter string PROGRAM_FILE = "program_file.mem"
-) (
+module if_stage (
     input  logic        clk_i,
     input  logic        rst_i,
 
@@ -9,6 +7,10 @@ module if_stage #(
 
     input  logic [31:0] redirect_target_i,  // from EX
     input  logic        redirect_taken_i,   // from EX
+
+    // instruction memory (outside the core)
+    output logic [31:0] imem_addr_o,
+    input  logic [31:0] imem_rdata_i,
 
     output logic [31:0] instr_o,
     output logic [31:0] pc_o,
@@ -41,12 +43,8 @@ module if_stage #(
         .y_o   (pc_next_w)
     );
 
-    instr_memory #(
-        .PROGRAM_FILE (PROGRAM_FILE)
-    ) u_instr_mem (
-        .addr_i  (pc_w),
-        .instr_o (instr_o)
-    );
+    assign imem_addr_o = pc_w;
+    assign instr_o     = imem_rdata_i;
 
     assign pc_o        = pc_w;
     assign pc_plus_4_o = pc_plus_4_w;

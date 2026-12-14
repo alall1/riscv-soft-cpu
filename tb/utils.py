@@ -15,17 +15,17 @@ HEX_DIR = REPO / "tests" / "hex"
 
 CLK_PERIOD_NS = 10
 
-# Hierarchical paths (from the cpu_core toplevel) of the state the tests inspect.
+# Hierarchical paths (from the cpu_top toplevel) of the state the tests inspect.
 CORE_PATHS = {
     "single-cycle": {
         "imem": "u_instr_mem.mem_r",
         "dmem": "u_data_mem.mem_r",
-        "regs": "u_reg_file.regs_r",
+        "regs": "u_core.u_reg_file.regs_r",
     },
     "pipelined": {
-        "imem": "u_if_stage.u_instr_mem.mem_r",
-        "dmem": "u_mem_stage.u_data_mem.mem_r",
-        "regs": "u_id_stage.u_reg_file.regs_r",
+        "imem": "u_instr_mem.mem_r",
+        "dmem": "u_data_mem.mem_r",
+        "regs": "u_core.u_id_stage.u_reg_file.regs_r",
     },
 }
 

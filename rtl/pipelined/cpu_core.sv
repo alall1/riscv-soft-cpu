@@ -1,14 +1,29 @@
 // 5-stage pipelined RV32I core (IF, ID, EX, MEM, WB).
 // Branches/jumps resolve in EX; RAW hazards stall in ID (no forwarding);
 // the register file bypasses WB -> ID ("half-cycle WB").
+//
+// Instruction and data memories live outside the core (see cpu_top.sv) and are
+// reached through the imem_* / dmem_* ports, so that synthesizing cpu_core alone
+// gives the real area/timing of the core. Both memories are read combinationally.
 module cpu_core
     import cpu_defs_pkg::*;
-#(
-    parameter string PROGRAM_FILE = "program_file.mem"
-) (
-    input  logic clk_i,
-    input  logic rst_i,
-    output logic debug_halt_o
+(
+    input  logic        clk_i,
+    input  logic        rst_i,
+
+    // instruction memory (IF stage)
+    output logic [31:0] imem_addr_o,    // byte address (PC)
+    input  logic [31:0] imem_rdata_i,   // instruction at imem_addr_o
+
+    // data memory (MEM stage)
+    output logic [31:0] dmem_addr_o,    // byte address
+    output logic        dmem_read_o,
+    output logic        dmem_write_o,
+    output mem_op_t     dmem_op_o,      // access size / signedness (funct3)
+    output logic [31:0] dmem_wdata_o,
+    input  logic [31:0] dmem_rdata_i,   // sign/zero-extended load data
+
+    output logic        debug_halt_o    // ebreak reached WB
 );
 
     // ------------------------------------------------------------------
@@ -122,14 +137,14 @@ module cpu_core
     // ==================================================================
     // IF
     // ==================================================================
-    if_stage #(
-        .PROGRAM_FILE (PROGRAM_FILE)
-    ) u_if_stage (
+    if_stage u_if_stage (
         .clk_i             (clk_i),
         .rst_i             (rst_i),
         .pc_stall_i        (pc_stall_w),
         .redirect_target_i (ex_redirect_target_w),
         .redirect_taken_i  (ex_redirect_taken_w),
+        .imem_addr_o       (imem_addr_o),
+        .imem_rdata_i      (imem_rdata_i),
         .instr_o           (if_instr_w),
         .pc_o              (if_pc_w),
         .pc_plus_4_o       (if_pc_plus_4_w),
@@ -285,13 +300,18 @@ module cpu_core
     // MEM
     // ==================================================================
     mem_stage u_mem_stage (
-        .clk_i        (clk_i),
         .alu_result_i (mem_alu_result_w),
         .store_data_i (mem_store_data_w),
         .mem_read_i   (mem_mem_read_w),
         .mem_write_i  (mem_mem_write_w),
         .mem_op_i     (mem_mem_op_w),
-        .read_data_o  (mem_read_data_w)
+        .read_data_o  (mem_read_data_w),
+        .dmem_addr_o  (dmem_addr_o),
+        .dmem_read_o  (dmem_read_o),
+        .dmem_write_o (dmem_write_o),
+        .dmem_op_o    (dmem_op_o),
+        .dmem_wdata_o (dmem_wdata_o),
+        .dmem_rdata_i (dmem_rdata_i)
     );
 
     mem_wb_reg u_mem_wb_reg (

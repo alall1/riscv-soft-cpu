@@ -3,7 +3,7 @@
     .venv/bin/pytest tb/test_runner.py -n auto      # everything (pytest-xdist optional)
     .venv/bin/pytest tb/test_runner.py -k pipelined # one design
     .venv/bin/pytest tb/test_runner.py -k alu       # one module
-    WAVES=1 .venv/bin/pytest tb/test_runner.py -k cpu_core   # dump FST waveforms
+    WAVES=1 .venv/bin/pytest tb/test_runner.py -k cpu_top    # dump FST waveforms
 
 Build directories and results land in sim_build/ (git-ignored).
 """
@@ -11,6 +11,9 @@ Build directories and results land in sim_build/ (git-ignored).
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -39,13 +42,12 @@ TESTS = [
     ("reg_file",      "units.test_reg_file",      BOTH, {}),
     ("pc_next_logic", "units.test_pc_next_logic", ("single-cycle",), {}),
     # pipeline stages
-    ("if_stage",  "pipelined.test_if_stage",  ("pipelined",), {"PROGRAM_FILE": HEX / "instrmem_test.mem"}),
+    ("if_stage",  "pipelined.test_if_stage",  ("pipelined",), {}),
     ("id_stage",  "pipelined.test_id_stage",  ("pipelined",), {}),
     ("ex_stage",  "pipelined.test_ex_stage",  ("pipelined",), {}),
-    ("mem_stage", "pipelined.test_mem_stage", ("pipelined",), {}),
     ("wb_stage",  "pipelined.test_wb_stage",  ("pipelined",), {}),
     # whole core: every program in tests/hex vs. the reference model
-    ("cpu_core",  "cpu.test_cpu_core",        BOTH, {}),
+    ("cpu_top",   "cpu.test_cpu_core",        BOTH, {}),
 ]
 
 
@@ -90,12 +92,25 @@ def test_rtl(design: str, toplevel: str, test_module: str, params: dict) -> None
     )
 
 
+@pytest.mark.parametrize("top", ("cpu_core", "cpu_top"))
 @pytest.mark.parametrize("design", BOTH)
-def test_lint(design: str) -> None:
-    """The full core must lint clean with verilator -Wall."""
-    import subprocess
-
-    cmd = ["verilator", "--lint-only", "-Wall", "--top-module", "cpu_core",
+def test_lint(design: str, top: str) -> None:
+    """The core and its simulation top must lint clean with verilator -Wall."""
+    cmd = ["verilator", "--lint-only", "-Wall", "--top-module", top,
            *map(str, rtl_sources(design))]
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.skipif(not (shutil.which("sv2v") and shutil.which("yosys")), reason="needs sv2v and yosys")
+@pytest.mark.parametrize("design", BOTH)
+def test_synth_not_pruned(design: str) -> None:
+    """Synthesizing cpu_core alone must keep the datapath: at least the 31x32
+    register file plus the PC in flops, and thousands of logic cells. Before the
+    memories moved out of the core, Yosys reduced the pipelined core to 26 cells."""
+    sys.path.insert(0, str(REPO / "syn"))
+    import synth
+
+    s = synth.summary(synth.synthesize(design, "generic"))
+    assert s["flops"] >= 31 * 32 + 31, s
+    assert s["cells"] >= 3000, s

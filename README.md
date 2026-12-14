@@ -645,20 +645,20 @@ Every program in `tests/hex` is also executed on a Python RV32I reference model 
 
 ## Running the Tests
 
-Simulation uses [cocotb](https://www.cocotb.org/) on Verilator; synthesis is planned with Yosys.
+Simulation uses [cocotb](https://www.cocotb.org/) on Verilator; synthesis uses sv2v + Yosys (see [Synthesis](#synthesis)).
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install cocotb pytest pytest-xdist
 .venv/bin/pytest tb/test_runner.py -n auto          # everything, both cores
 .venv/bin/pytest tb/test_runner.py -k pipelined     # one design
-.venv/bin/pytest tb/test_runner.py -k cpu_core -s   # whole-program tests, prints cycles/CPI
-WAVES=1 .venv/bin/pytest tb/test_runner.py -k "pipelined-cpu_core"   # dump an FST waveform
+.venv/bin/pytest tb/test_runner.py -k cpu_top -s    # whole-program tests, prints cycles/CPI
+WAVES=1 .venv/bin/pytest tb/test_runner.py -k "pipelined-cpu_top"    # dump an FST waveform
 ```
 
 Layout:
 
-* `tb/test_runner.py` builds each DUT with Verilator and runs its cocotb module; it also lints both cores with `verilator -Wall`.
+* `tb/test_runner.py` builds each DUT with Verilator and runs its cocotb module. It also lints both cores with `verilator -Wall` and checks that Yosys does not prune either core.
 * `tb/utils.py` holds shared helpers: clock/reset, `settle()`/`tick()`, `expect()`/`expect_all()`, memory peeking, `run_program()`.
 * `tb/models.py` holds the reference models: constants parsed from `cpu_defs_pkg.sv`, an ALU model, and `RV32ISim`, a small RV32I instruction-set simulator.
 * `tb/units/` tests leaf modules against both RTL trees, `tb/pipelined/` tests the pipeline stages, and `tb/cpu/` runs every program in `tests/hex` on each core.
@@ -679,21 +679,45 @@ Build output goes to `sim_build/` (git-ignored).
 
 ---
 
-## Debugging Support
+## Core Interface
 
-The CPU exposes several debug signals to make simulation easier.
+Both cores have the same ports, so they (and a later forwarding version) can be swapped in the same wrapper and compared fairly. The instruction and data memories are outside `cpu_core`; `cpu_top.sv` connects them for simulation.
 
-Examples include:
+| Port | Dir | Width | Purpose |
+|------|-----|-------|---------|
+| `clk_i`, `rst_i` | in | 1 | Clock; synchronous active-high reset |
+| `imem_addr_o` | out | 32 | PC (byte address) of the instruction being fetched |
+| `imem_rdata_i` | in | 32 | Instruction at `imem_addr_o` (combinational read) |
+| `dmem_addr_o` | out | 32 | Load/store byte address (ALU result) |
+| `dmem_read_o`, `dmem_write_o` | out | 1 | Load / store strobe |
+| `dmem_op_o` | out | 3 | Access size and signedness (`funct3`: byte/half/word, signed/unsigned) |
+| `dmem_wdata_o` | out | 32 | Store data (`rs2`) |
+| `dmem_rdata_i` | in | 32 | Load data, already sign/zero-extended by the memory |
+| `debug_halt_o` | out | 1 | `ebreak` reached (single-cycle: fetched; pipelined: in WB) |
 
-* Current PC
-* Current instruction
-* ALU result
-* Immediate value
-* Writeback value
-* Destination register
-* Halt signal
+Why the memories are outside the core: synthesis removes any logic that cannot affect an output. With the program in a constant ROM inside the core and only `debug_halt_o` coming out, Yosys reduced the pipelined core to 26 cells. With the buses as ports, the instruction is an unknown input, so the whole decoder and datapath must be kept, and every register value can reach `dmem_wdata_o`/`dmem_addr_o`.
 
-These signals made it easier to inspect pipeline behavior in the waveform viewer and identify where an incorrect value first appeared.
+For waveform debugging, the internal signals (`id_*_w`, `ex_*_w`, ...) are still visible in the FST dump.
+
+---
+
+## Synthesis
+
+```bash
+python3 syn/synth.py single-cycle                  # generic gates
+python3 syn/synth.py pipelined --target xilinx     # also: ice40, ecp5
+```
+
+The script converts the SystemVerilog with `sv2v` (Yosys' own frontend rejects enum-typed ports and packages), synthesizes `cpu_core` only, and writes the netlist and cell statistics to `syn/out/<design>/<target>/`.
+
+Area today (Yosys `synth_xilinx`, 7-series):
+
+| Core | Flip-flops | LUTs | CARRY4 |
+|------|-----------:|-----:|-------:|
+| Single-cycle | 1056 | 1802 | 44 |
+| Pipelined | 1558 | 2010 | 44 |
+
+These are out-of-context numbers: the core has about 170 I/O pins, which is fine for measuring the core but too many to bring to board pins. Yosys does not report Fmax; that needs place and route (nextpnr for iCE40/ECP5, or Vivado for Xilinx parts).
 
 ---
 
