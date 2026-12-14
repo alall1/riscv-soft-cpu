@@ -1,6 +1,6 @@
 # RISC-V Soft CPU
 
-A SystemVerilog implementation of an RV32I soft CPU, built progressively from a single-cycle processor into a 5-stage pipelined processor with control hazard handling, RAW hazard detection, pipeline stalls/flushes, and half-cycle writeback support.
+A SystemVerilog implementation of an RV32I soft CPU, built progressively from a single-cycle processor into a 5-stage pipelined processor with control hazard handling, RAW hazard detection, pipeline stalls/flushes, half-cycle writeback support, and an optional full forwarding network.
 
 This project was developed to deepen my understanding of computer architecture, digital design, pipelining, datapath/control design, and verification using simulation-driven testing.
 
@@ -26,6 +26,7 @@ This project was developed to deepen my understanding of computer architecture, 
 * Implemented control hazard handling for branches and jumps resolved in the EX stage.
 * Implemented RAW hazard detection with pipeline stalls and bubble insertion.
 * Added half-cycle writeback support using a register file write-through bypass, reducing unnecessary stalls for WB-to-ID dependencies.
+* Added a forwarding build of the pipelined core (MEM-to-EX and WB-to-EX forwarding, one-cycle load-use stall), selected with a parameter, so stalling and forwarding can be measured on identical RTL.
 * Created assembly-level test programs and converted them into instruction-memory hex files using an external assembly-to-hex translator.
 * Verified functionality using module-level and CPU-level cocotb testbenches (Verilator), with a Python RV32I reference model as the golden result for every test program.
 
@@ -33,12 +34,18 @@ This project was developed to deepen my understanding of computer architecture, 
 
 ## Architecture Overview
 
-This repository contains two main CPU designs:
+This repository contains three core variants, all with the same ports:
+
+| Variant | RTL | RAW hazards |
+|---------|-----|-------------|
+| `single-cycle` | `rtl/single-cycle/` | none (one instruction at a time) |
+| `pipelined` | `rtl/pipelined/`, `FORWARDING = 0` | stall in ID until the producer reaches WB |
+| `pipelined-fwd` | `rtl/pipelined/`, `FORWARDING = 1` | forward from MEM and WB; stall one cycle only for load-use |
 
 1. **Single-cycle CPU**
    A baseline implementation where each instruction completes in one clock cycle.
 
-2. **5-stage pipelined CPU**
+2. **5-stage pipelined CPU** (with or without forwarding)
    A more realistic CPU design that overlaps instruction execution across five pipeline stages:
 
    * IF: Instruction Fetch
@@ -427,6 +434,45 @@ This reduces unnecessary stalls and improves pipeline performance while keeping 
 
 ---
 
+## Forwarding (`pipelined-fwd`)
+
+`cpu_core` and `cpu_top` in `rtl/pipelined/` take a `FORWARDING` parameter (default 0). With `FORWARDING = 1`:
+
+* **Paths.** Each EX operand has a 3-to-1 mux: the value read in ID, the ALU result of the instruction in MEM (EX/MEM), or the writeback value of the instruction in WB (MEM/WB). The newest producer wins (MEM before WB). x0 is never forwarded. WB-to-ID stays in the register file's write-through bypass.
+* **Everything that reads a register in EX is covered**, because all of them sit behind those two muxes: ALU operands, branch compares, the `jalr` base, load/store addresses and store data.
+* **Load-use: one bubble.** Loads issue from EX and the data is in the RAM's output register during MEM. An instruction directly behind a load (in ID while the load is in EX) stalls one cycle and then gets the data from WB. An instruction two behind a load needs no stall.
+* **Not forwarded from MEM:** load data (see above), and `jal`/`jalr` links. A jump redirects in EX and flushes the two slots behind it, so the next real instruction reaches EX after the jump has written back. MEM therefore forwards only the ALU result, which keeps `load_extend` and the PC+4 mux out of the forwarding path.
+* **The decision is made in ID and registered.** `forwarding_unit` compares the ID instruction's source registers with the destinations of the instructions now in EX and MEM (which will be in MEM and WB when it gets to EX) and stores the two 2-bit selects in ID/EX. EX then only has the muxes, not the 5-bit compares in front of the ALU. A first version that compared in EX was 2 LUT levels deeper on Xilinx (11 vs 9) and about 170 LUTs larger.
+* **Hazard unit.** With `FORWARDING = 1`, `hazard_unit` stalls only when the instruction in EX is a load whose destination the ID instruction reads. Redirect flushes keep priority.
+
+Why a parameter and not a third folder: the two pipelined builds differ in the hazard unit, the forwarding unit, two operand muxes and four flip-flops; the other 24 files are the same. A copy would mean making every future fix twice (the problem `single-cycle/` and `pipelined/` already have), and the parameter guarantees that the measured difference is forwarding and nothing else. In the stalling build the select registers are constant and synthesis removes them: its flip-flop count is unchanged at 469.
+
+### Cycle counts
+
+Measured in simulation, from reset to `ebreak` in WB (`.venv/bin/python tb/compare_cycles.py` after the `cpu_top` tests). `fwd-mem (model)` is the timing model's count for a forwarding core that also forwards load data straight from MEM, which removes the load-use bubble but puts RAM output, `load_extend`, the forwarding mux, the ALU and the next RAM address in one cycle; it was not built.
+
+| program | instr | single-cycle | pipelined | pipelined-fwd | fwd saves | fwd CPI | fwd-mem (model) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `branch_test` | 9 | 10 | 25 | 25 | 0 (0%) | 2.78 | 25 |
+| `checksum_test` | 98 | 106 | 194 | 151 | 43 (22%) | 1.54 | 144 |
+| `ctrlhazard_test` | 53 | 54 | 67 | 67 | 0 (0%) | 1.26 | 67 |
+| `fwd_alu_test` | 45 | 46 | 94 | 49 | 45 (48%) | 1.09 | 49 |
+| `fwd_branch_test` | 46 | 47 | 108 | 74 | 34 (31%) | 1.61 | 74 |
+| `fwd_load_test` | 48 | 67 | 99 | 70 | 29 (29%) | 1.46 | 56 |
+| `fwd_loop_test` | 729 | 746 | 1227 | 1081 | 146 (12%) | 1.48 | 1065 |
+| `itype_test` | 13 | 14 | 35 | 17 | 18 (51%) | 1.31 | 17 |
+| `jump_test` | 8 | 9 | 18 | 18 | 0 (0%) | 2.25 | 18 |
+| `loadstore_test` | 21 | 29 | 39 | 26 | 13 (33%) | 1.24 | 25 |
+| `nohazard_test` | 17 | 18 | 21 | 21 | 0 (0%) | 1.24 | 21 |
+| `rawhazard_test` | 7 | 8 | 19 | 13 | 6 (32%) | 1.86 | 13 |
+| `rtype_test` | 14 | 15 | 34 | 18 | 16 (47%) | 1.29 | 18 |
+| `utype_test` | 4 | 5 | 9 | 8 | 1 (11%) | 2.00 | 8 |
+
+* Forwarding removes 12-51% of the cycles of every program with data dependencies and none from `branch_test`, `jump_test`, `ctrlhazard_test` and `nohazard_test`, which have none. Once forwarding is in, the 2-cycle taken-branch/jump penalty is the largest remaining cost (`branch_test` CPI 2.78, `jump_test` 2.25).
+* The single-cycle core needs the fewest cycles on every program (CPI 1, 2 for loads). A pipelined core is only faster if its clock is faster by more than its CPI; that needs place and route, which this repo does not have yet (see [Timing](#timing)).
+
+---
+
 ## Stall and Flush Priority
 
 Control hazards are given priority over data hazards.
@@ -606,7 +652,17 @@ RAW hazard tests included:
 
 ---
 
-### 6. Half-Cycle Writeback Testing
+### 6. Forwarding Testing
+
+* `tb/pipelined/test_forwarding_unit.py`: exhaustive over 4 registers and every enable, load and uses flag, against a model of the rules, plus named cases (distance 1 and 2, both operands, newest producer wins, load not a MEM source, x0, unused rs fields).
+* `tb/pipelined/test_hazard_unit.py`: exhaustive over the same space for both builds (stall rules with and without forwarding, redirect priority), plus named cases.
+* `tests/asm/fwd_alu_test.s`, `fwd_load_test.s`, `fwd_branch_test.s`, `fwd_loop_test.s`: hand-written programs where almost every instruction depends on the previous one or two (EX-EX, MEM-EX, load-use on rs1/rs2/both, load to store data and address, load to branch and `jalr`, sign-extended loads, pointer chasing, x0, branch operands, `jalr` targets, links).
+* `tb/progen.py`: 40 random programs per core variant built from a pool of 7 registers, so dependencies at distance 1 and 2 are the norm, with forward-only branches and jumps.
+* Every whole-program run checks memory and all 32 registers against the reference model **and** the exact cycle count against a timing model of the variant (`models.expected_cycles`), so a hazard unit that stalls too much fails as surely as one that stalls too little.
+
+Ten deliberate bugs (forwarding priority swapped, x0 forwarded from MEM or WB, no WB forwarding, store data not forwarded, load data missing from the WB path, no load-use stall, over-stalling, and two that only the unit tests can see) were each caught by these tests.
+
+### 7. Half-Cycle Writeback Testing
 
 After implementing the half-cycle (write-through) register file writeback, I updated the hazard logic so that MEM/WB dependencies no longer caused stalls.
 
@@ -623,7 +679,7 @@ The important expected result was:
 
 ---
 
-### 7. End-to-End CPU Testbench
+### 8. End-to-End CPU Testbench
 
 The CPU-level testbench loads a program, runs the processor, and stops when the CPU reaches `ebreak`.
 
@@ -648,18 +704,22 @@ Simulation uses [cocotb](https://www.cocotb.org/) on Verilator; synthesis uses s
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install cocotb pytest pytest-xdist
-.venv/bin/pytest tb/test_runner.py -n auto          # everything, both cores
-.venv/bin/pytest tb/test_runner.py -k pipelined     # one design
+.venv/bin/pytest tb/test_runner.py -n auto          # everything, all three variants
+.venv/bin/pytest tb/test_runner.py -k pipelined-fwd # one variant
 .venv/bin/pytest tb/test_runner.py -k cpu_top -s    # whole-program tests, prints cycles/CPI
-WAVES=1 .venv/bin/pytest tb/test_runner.py -k "pipelined-cpu_top"    # dump an FST waveform
+.venv/bin/python tb/compare_cycles.py               # cycle table across the variants (after the cpu_top tests)
+.venv/bin/python tb/rvasm.py tests/asm/foo.s        # assemble a program into tests/hex/foo.mem
+WAVES=1 .venv/bin/pytest tb/test_runner.py -k "pipelined-fwd-cpu_top"    # dump an FST waveform
 ```
 
 Layout:
 
-* `tb/test_runner.py` builds each DUT with Verilator and runs its cocotb module. It also lints both cores with `verilator -Wall` and checks that Yosys does not prune either core.
+* `tb/test_runner.py` builds each DUT with Verilator and runs its cocotb module. Its `VARIANTS` table maps each core variant to an RTL folder and parameters. It also lints all three cores with `verilator -Wall`, checks that Yosys does not prune any of them, and checks that every `tests/asm/*.s` assembles to its `tests/hex/*.mem`.
+* `tb/rvasm.py` is a small RV32I assembler for the test programs (the hex files used to come from an external tool, so nothing kept them in step with the sources).
+* `tb/progen.py` generates the random hazard-dense programs.
 * `tb/utils.py` holds shared helpers: clock/reset, `settle()`/`tick()`, `expect()`/`expect_all()`, memory peeking, `run_program()`.
-* `tb/models.py` holds the reference models: constants parsed from `cpu_defs_pkg.sv`, an ALU model, and `RV32ISim`, a small RV32I instruction-set simulator.
-* `tb/units/` tests leaf modules against both RTL trees, `tb/pipelined/` tests the pipeline stages, and `tb/cpu/` runs every program in `tests/hex` on each core.
+* `tb/models.py` holds the reference models: constants parsed from `cpu_defs_pkg.sv`, an ALU model, `RV32ISim`, a small RV32I instruction-set simulator that also records the executed trace, and `expected_cycles`, the timing model of each variant.
+* `tb/units/` tests leaf modules against both RTL trees, `tb/pipelined/` tests the pipeline stages and the hazard and forwarding units, and `tb/cpu/` runs every program in `tests/hex` and the random programs on each core variant.
 
 Build output goes to `sim_build/` (git-ignored).
 
@@ -679,7 +739,7 @@ Build output goes to `sim_build/` (git-ignored).
 
 ## Core Interface
 
-Both cores have the same ports, so they (and a later forwarding version) can be swapped in the same wrapper and compared fairly. The instruction and data memories are outside `cpu_core`; `cpu_top.sv` connects them as block RAMs. Both memory buses are synchronous: data comes back one enabled clock edge after the address.
+All three core variants have the same ports, so they can be swapped in the same wrapper and compared fairly. The instruction and data memories are outside `cpu_core`; `cpu_top.sv` connects them as block RAMs. Both memory buses are synchronous: data comes back one enabled clock edge after the address.
 
 | Port | Dir | Width | Purpose |
 |------|-----|-------|---------|
@@ -705,6 +765,7 @@ For waveform debugging, the internal signals (`id_*_w`, `ex_*_w`, ...) are still
 ```bash
 python3 syn/synth.py single-cycle                          # cpu_core, generic gates
 python3 syn/synth.py pipelined --target xilinx             # cpu_core; also: ice40, ecp5
+python3 syn/synth.py pipelined-fwd --target xilinx         # the forwarding build (FORWARDING = 1)
 python3 syn/synth.py pipelined --target ice40 --harness    # cpu_core in a 4-pin timing harness
 python3 syn/synth.py pipelined --target xilinx --system    # cpu_top: core + BRAM memories
 ```
@@ -725,24 +786,29 @@ In `cpu_top` (`--system`) the program is inside the design, but in block RAM, wh
 
 ### Area
 
-| Core | Target | Flip-flops | LUTs | LUT RAM | BRAM | Carry |
-|------|--------|-----------:|-----:|--------:|-----:|------:|
-| Single-cycle | xilinx (7-series) | 34 | 877 | 12 RAM32M | 0 | 44 CARRY4 |
-| Pipelined | xilinx (7-series) | 469 | 1209 | 12 RAM32M | 0 | 44 CARRY4 |
-| Single-cycle | ice40 | 1058 | 3051 | – | 0 | 122 |
-| Pipelined | ice40 | 440 | 1251 | – | 4 SB_RAM40_4K | 122 |
-| Single-cycle | ecp5 | 34 | 1957 | 32 DPR16X4 | 0 | 63 CCU2C |
-| Pipelined | ecp5 | 469 | 1321 | 32 DPR16X4 | 0 | 63 CCU2C |
+| Core | Target | Flip-flops | LUTs | LUT RAM | BRAM | Carry | Logic depth |
+|------|--------|-----------:|-----:|--------:|-----:|------:|------:|
+| Single-cycle | xilinx (7-series) | 34 | 877 | 12 RAM32M | 0 | 44 CARRY4 | 10 |
+| Pipelined | xilinx (7-series) | 469 | 1199 | 12 RAM32M | 0 | 44 CARRY4 | 8 |
+| Pipelined + fwd | xilinx (7-series) | 473 | 1282 | 12 RAM32M | 0 | 44 CARRY4 | 9 |
+| Single-cycle | ice40 | 1058 | 3051 | – | 0 | 122 | 17 |
+| Pipelined | ice40 | 440 | 1245 | – | 4 SB_RAM40_4K | 122 | 14 |
+| Pipelined + fwd | ice40 | 444 | 1415 | – | 4 SB_RAM40_4K | 122 | 16 |
+| Single-cycle | ecp5 | 34 | 1957 | 32 DPR16X4 | 0 | 63 CCU2C | 9 |
+| Pipelined | ecp5 | 469 | 1562 | 32 DPR16X4 | 0 | 63 CCU2C | 8 |
+| Pipelined + fwd | ecp5 | 473 | 1562 | 32 DPR16X4 | 0 | 63 CCU2C | 10 |
 
 These are `cpu_core` alone, out of context (Xilinx runs with `-noiopad`, so I/O buffers are not counted). `cpu_top` adds the two memories: 2 RAMB18E1 on Xilinx, 4 SB_RAM40_4K on iCE40, 2 DP16KD on ECP5, and no flip-flops.
 
 The register file has no reset, so it maps to LUT RAM instead of about 990 flip-flops and a 32-to-1 read mux per port. iCE40 has no LUT RAM and its BRAM reads synchronously, so the single-cycle core (which reads the register file combinationally) gets a flip-flop register file there, while the pipelined core absorbs its ID/EX register into BRAM. The `generic` target has no RAM primitives, so it always builds the register file from flip-flops; do not use it for area.
 
-**Treat LUT counts as ±20%.** ABC's results move a lot with small changes: the same single-cycle core is 877 LUTs alone and 1099 inside `cpu_top` on Xilinx, with identical flip-flops, and three equivalent ways of handling its reset came out at 877, 1126 and 1151. Differences between cores smaller than that are not meaningful from Yosys alone; flip-flop and RAM counts are exact.
+Forwarding costs 4 flip-flops (the two registered selects) and, on the LUT counts, +83 on Xilinx and +170 on iCE40; on ECP5 the two builds came out identical. Those differences are inside the noise described next, so the honest summary is "a few percent of area, 1-2 LUT levels".
+
+**Treat LUT counts as ±20%.** ABC's results move a lot with small changes. The stalling pipelined core is logically the same on `main` and with this change, and came out at 1321 LUTs and 1562 LUTs on ECP5. the same single-cycle core is 877 LUTs alone and 1099 inside `cpu_top` on Xilinx, with identical flip-flops, and three equivalent ways of handling its reset came out at 877, 1126 and 1151. Differences between cores smaller than that are not meaningful from Yosys alone; flip-flop and RAM counts are exact.
 
 ### Timing
 
-Yosys has no timing model, so it cannot give Fmax. The script reports a proxy: the most LUT levels on any path between flops, RAMs and ports (a LUT-RAM read counts as one level; carry chains and MUXF7/8 count as zero, so adders are under-weighted). On Xilinx, `cpu_core` is 10 levels single-cycle and 9 pipelined; on iCE40 17 and 14 (the single-cycle core's flip-flop register file adds a 32-to-1 mux).
+Yosys has no timing model, so it cannot give Fmax. The script reports a proxy: the most LUT levels on any path between flops, RAMs and ports (a LUT-RAM read counts as one level; carry chains and MUXF7/8 count as zero, so adders are under-weighted). See the last column of the area table. On Xilinx the single-cycle core is 10 levels, pipelined 8 to 9 (it varies by one between equivalent netlists), pipelined with forwarding 9; on iCE40 17, 14 and 16 (the single-cycle core's flip-flop register file adds a 32-to-1 mux). Forwarding adds a 3-to-1 mux in front of the ALU, and with it the operand path into the data RAM address and the branch compare.
 
 That the single-cycle core is barely deeper than the pipelined one is real, not a bug: block RAMs register both ends of every memory access, so the single-cycle core's longest path is no longer fetch-to-writeback. It is RAM output → decode → register file → ALU → branch compare → next PC → RAM address, which is roughly the pipelined ID+EX path. What the LUT count misses is that it starts at a BRAM clock-to-out and ends at a BRAM address setup, both slower than a flip-flop's, so expect the single-cycle Fmax to come out lower than the depth suggests.
 
@@ -790,13 +856,7 @@ Instead of relying on a fixed cycle count only, test programs end with `ebreak`,
 
 Before implementing a complete forwarding network, I added half-cycle writeback as a simpler optimization.
 
-This reduces stalls for WB-to-ID dependencies without adding new forwarding muxes to the datapath.
-
-A full forwarding implementation can still be added later for paths such as:
-
-* EX/MEM to EX
-* MEM/WB to EX
-* Load-use hazard handling
+This reduces stalls for WB-to-ID dependencies without adding new forwarding muxes to the datapath. The forwarding build keeps it, so its forwarding muxes only need the MEM and WB sources (see [Forwarding](#forwarding-pipelined-fwd)).
 
 ---
 
@@ -826,20 +886,12 @@ This project demonstrates experience with:
 
 Potential future extensions include:
 
-* Full forwarding network
-* EX/MEM-to-EX forwarding
-* MEM/WB-to-EX forwarding
-* Load-use hazard forwarding/stall refinement
-* Branch prediction
+* Place and route (nextpnr for iCE40/ECP5) to get Fmax, without which the single-cycle vs pipelined vs forwarding comparison is cycles only
+* Load data forwarded from MEM (no load-use bubble; see the `fwd-mem` column in [Cycle counts](#cycle-counts))
+* Branch prediction or earlier branch resolution (the 2-cycle redirect penalty is the largest cost left with forwarding)
 * Instruction/data cache
 * CSR support
 * More complete RV32I compliance testing
-* FPGA synthesis and timing comparison
-* Performance comparison between:
-
-  * no forwarding
-  * half-cycle writeback
-  * full forwarding
 
 ---
 

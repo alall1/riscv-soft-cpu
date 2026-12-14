@@ -51,4 +51,10 @@ package cpu_defs_pkg;
         MEM_HALF_U  = 3'b101
     } mem_op_t;
 
+    typedef enum logic [1:0] {  // forwarding mux select for an EX operand (forwarding build only)
+        FWD_NONE   = 2'b00,     // value read from the register file in ID (ID/EX)
+        FWD_MEM    = 2'b01,     // result of the instruction in MEM (EX/MEM), never a load
+        FWD_WB     = 2'b10      // result of the instruction in WB (MEM/WB), loads included
+    } fwd_sel_t;
+
 endpackage

@@ -10,6 +10,8 @@ module id_ex_reg
     // datapath
     input  logic [31:0] id_rs1_data_i,
     input  logic [31:0] id_rs2_data_i,
+    input  fwd_sel_t    id_rs1_sel_i,       // operand forwarding selects (FWD_NONE without forwarding)
+    input  fwd_sel_t    id_rs2_sel_i,
     input  logic [4:0]  id_rd_addr_i,
     input  logic [31:0] id_imm_i,
     input  logic [31:0] id_pc_i,
@@ -18,6 +20,8 @@ module id_ex_reg
 
     output logic [31:0] ex_rs1_data_o,
     output logic [31:0] ex_rs2_data_o,
+    output fwd_sel_t    ex_rs1_sel_o,
+    output fwd_sel_t    ex_rs2_sel_o,
     output logic [4:0]  ex_rd_addr_o,
     output logic [31:0] ex_imm_o,
     output logic [31:0] ex_pc_o,
@@ -56,6 +60,8 @@ module id_ex_reg
         if (rst_i || flush_i) begin
             ex_rs1_data_o    <= 32'h00000000;
             ex_rs2_data_o    <= 32'h00000000;
+            ex_rs1_sel_o     <= FWD_NONE;
+            ex_rs2_sel_o     <= FWD_NONE;
             ex_rd_addr_o     <= 5'b00000;
             ex_imm_o         <= 32'h00000000;
             ex_pc_o          <= 32'h00000000;
@@ -77,6 +83,8 @@ module id_ex_reg
         end else begin
             ex_rs1_data_o    <= id_rs1_data_i;
             ex_rs2_data_o    <= id_rs2_data_i;
+            ex_rs1_sel_o     <= id_rs1_sel_i;
+            ex_rs2_sel_o     <= id_rs2_sel_i;
             ex_rd_addr_o     <= id_rd_addr_i;
             ex_imm_o         <= id_imm_i;
             ex_pc_o          <= id_pc_i;

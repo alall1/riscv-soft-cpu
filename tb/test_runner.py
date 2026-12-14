@@ -1,7 +1,7 @@
 """pytest entry point: builds each DUT with Verilator and runs its cocotb tests.
 
     .venv/bin/pytest tb/test_runner.py -n auto      # everything (pytest-xdist optional)
-    .venv/bin/pytest tb/test_runner.py -k pipelined # one design
+    .venv/bin/pytest tb/test_runner.py -k "pipelined-fwd"  # one variant
     .venv/bin/pytest tb/test_runner.py -k alu       # one module
     WAVES=1 .venv/bin/pytest tb/test_runner.py -k cpu_top    # dump FST waveforms
 
@@ -25,9 +25,19 @@ RTL = REPO / "rtl"
 HEX = REPO / "tests" / "hex"
 BUILD = REPO / "sim_build"
 
-BOTH = ("single-cycle", "pipelined")
+# Core variants: name -> (RTL folder, parameters of the top level). The two
+# pipelined variants are the same RTL; FORWARDING switches the hazard handling.
+VARIANTS = {
+    "single-cycle":  ("single-cycle", {}),
+    "pipelined":     ("pipelined", {}),
+    "pipelined-fwd": ("pipelined", {"FORWARDING": 1}),
+}
+BOTH = ("single-cycle", "pipelined")    # one variant per RTL folder, for leaf modules
+CORES = tuple(VARIANTS)
 
-# (toplevel, test module (relative to tb/), designs it runs on, extra parameters)
+# (toplevel, test module (relative to tb/), variants it runs on, extra parameters).
+# The variant's parameters are applied only to top levels that take FORWARDING.
+HAS_FORWARDING_PARAM = {"cpu_top", "cpu_core", "hazard_unit"}
 TESTS = [
     # leaf modules: run against each RTL tree that contains them
     ("adder",         "units.test_adder",         BOTH, {}),
@@ -48,13 +58,16 @@ TESTS = [
     ("id_stage",  "pipelined.test_id_stage",  ("pipelined",), {}),
     ("ex_stage",  "pipelined.test_ex_stage",  ("pipelined",), {}),
     ("wb_stage",  "pipelined.test_wb_stage",  ("pipelined",), {}),
-    # whole core: every program in tests/hex vs. the reference model
-    ("cpu_top",   "cpu.test_cpu_core",        BOTH, {}),
+    ("hazard_unit",     "pipelined.test_hazard_unit",     ("pipelined", "pipelined-fwd"), {}),
+    ("forwarding_unit", "pipelined.test_forwarding_unit", ("pipelined",), {}),
+    # whole core: every program in tests/hex, plus random hazard-dense programs,
+    # vs. the reference model (results and exact cycle counts)
+    ("cpu_top",   "cpu.test_cpu_core",        CORES, {}),
 ]
 
 
-def rtl_sources(design: str) -> list[Path]:
-    d = RTL / design
+def rtl_sources(variant: str) -> list[Path]:
+    d = RTL / VARIANTS[variant][0]
     pkg = d / "cpu_defs_pkg.sv"
     return [pkg] + sorted(p for p in d.glob("*.sv") if p != pkg)
 
@@ -63,8 +76,14 @@ def sv_param(value) -> str:
     return f'"{value}"' if isinstance(value, (str, Path)) else str(value)
 
 
+def top_params(variant: str, top: str, extra: dict | None = None) -> dict:
+    params = dict(VARIANTS[variant][1]) if top in HAS_FORWARDING_PARAM else {}
+    params.update(extra or {})
+    return params
+
+
 CASES = [
-    pytest.param(design, top, module, params, id=f"{design}-{top}")
+    pytest.param(design, top, module, top_params(design, top, params), id=f"{design}-{top}")
     for top, module, designs, params in TESTS
     for design in designs
 ]
@@ -95,17 +114,18 @@ def test_rtl(design: str, toplevel: str, test_module: str, params: dict) -> None
 
 
 @pytest.mark.parametrize("top", ("cpu_core", "cpu_top"))
-@pytest.mark.parametrize("design", BOTH)
+@pytest.mark.parametrize("design", CORES)
 def test_lint(design: str, top: str) -> None:
     """The core and its simulation top must lint clean with verilator -Wall."""
-    cmd = ["verilator", "--lint-only", "-Wall", "--top-module", top,
+    gparams = [f"-G{k}={v}" for k, v in top_params(design, top).items()]
+    cmd = ["verilator", "--lint-only", "-Wall", "--top-module", top, *gparams,
            *map(str, rtl_sources(design))]
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
 
 @pytest.mark.skipif(not (shutil.which("sv2v") and shutil.which("yosys")), reason="needs sv2v and yosys")
-@pytest.mark.parametrize("design", BOTH)
+@pytest.mark.parametrize("design", CORES)
 def test_synth_not_pruned(design: str) -> None:
     """Synthesizing cpu_core alone must keep the datapath: at least the 31x32
     register file plus the PC in flops (the generic target has no RAM cells, so
@@ -120,7 +140,7 @@ def test_synth_not_pruned(design: str) -> None:
 
 
 @pytest.mark.skipif(not (shutil.which("sv2v") and shutil.which("yosys")), reason="needs sv2v and yosys")
-@pytest.mark.parametrize("design", BOTH)
+@pytest.mark.parametrize("design", CORES)
 def test_synth_harness_keeps_core(design: str) -> None:
     """The timing harness must contain the whole core and nothing it can fold
     away: its flops are the core's plus 64 input, 1 reset, 103 output and 103
@@ -140,7 +160,7 @@ def test_synth_harness_keeps_core(design: str) -> None:
 
 @pytest.mark.skipif(not (shutil.which("sv2v") and shutil.which("yosys")), reason="needs sv2v and yosys")
 @pytest.mark.parametrize("target,bram,per_memory", [("xilinx", "RAMB18E1", 1), ("ice40", "SB_RAM40_4K", 2)])
-@pytest.mark.parametrize("design", BOTH)
+@pytest.mark.parametrize("design", CORES)
 def test_synth_memories_are_bram(design: str, target: str, bram: str, per_memory: int) -> None:
     """In cpu_top both memories must map to block RAM (64x32 is one RAMB18 on
     Xilinx, two 256x16 SB_RAM40_4K on iCE40), and none of the core's flops may
@@ -152,3 +172,16 @@ def test_synth_memories_are_bram(design: str, target: str, bram: str, per_memory
     core = synth.summary(synth.synthesize(design, target))
     assert system["by_type"].get(bram, 0) == core["by_type"].get(bram, 0) + 2 * per_memory, system["by_type"]
     assert system["flops"] == core["flops"], (core, system)
+
+
+def test_hex_matches_asm() -> None:
+    """Every tests/asm/*.s assembles (tb/rvasm.py) to its tests/hex/*.mem, so the
+    hex files cannot drift from their sources. Regenerate with
+    `python3 tb/rvasm.py tests/asm/*.s`."""
+    sys.path.insert(0, str(TB_DIR))
+    from rvasm import assemble, to_mem
+
+    for src in sorted((REPO / "tests" / "asm").glob("*.s")):
+        mem = HEX / f"{src.stem}.mem"
+        expected = "".join(line.strip().lower() + "\n" for line in mem.read_text().splitlines() if line.strip())
+        assert to_mem(assemble(src.read_text())) == expected, f"{mem.name} does not match {src.name}"

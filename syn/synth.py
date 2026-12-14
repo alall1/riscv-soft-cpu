@@ -2,6 +2,7 @@
 """Synthesize one core with Yosys and report area.
 
     python3 syn/synth.py pipelined                 # generic gates, prints cell stats
+    python3 syn/synth.py pipelined-fwd --target xilinx   # pipelined with forwarding
     python3 syn/synth.py single-cycle --target xilinx
     python3 syn/synth.py pipelined --target ice40 --json
     python3 syn/synth.py pipelined --target ice40 --harness   # for place and route
@@ -26,6 +27,9 @@ System: --system synthesizes cpu_top, the core with its instruction and data
 memories as block RAM (the program comes from --program, default the
 checksum test), and reports whether both memories mapped to BRAM.
 
+Designs are the core variants: single-cycle, pipelined (stalls on RAW
+hazards) and pipelined-fwd (the same RTL with FORWARDING = 1).
+
 Outputs go to syn/out/<design>/<target>[-harness|-system]/ (git-ignored): the sv2v
 output, the Yosys log, the netlist (.v and .json), and stat.txt / stat.json.
 """
@@ -40,7 +44,13 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-DESIGNS = ("single-cycle", "pipelined")
+# variant -> (RTL folder, parameters of cpu_core / cpu_top)
+VARIANTS = {
+    "single-cycle":  ("single-cycle", {}),
+    "pipelined":     ("pipelined", {}),
+    "pipelined-fwd": ("pipelined", {"FORWARDING": 1}),
+}
+DESIGNS = tuple(VARIANTS)
 
 # target -> Yosys synthesis command ({top} is filled in)
 TARGETS = {
@@ -66,13 +76,13 @@ LUTRAM_READ_PORTS = ("ADDRA", "ADDRB", "ADDRC", "ADDRD", "A", "DPRA", "RAD")
 
 
 def core_sources(design: str) -> list[Path]:
-    d = REPO / "rtl" / design
+    d = REPO / "rtl" / VARIANTS[design][0]
     pkg = d / "cpu_defs_pkg.sv"
     return [pkg] + sorted(p for p in d.glob("*.sv") if p != pkg and p.name not in NOT_CORE)
 
 
 def system_sources(design: str) -> list[Path]:
-    d = REPO / "rtl" / design
+    d = REPO / "rtl" / VARIANTS[design][0]
     pkg = d / "cpu_defs_pkg.sv"
     return [pkg] + sorted(p for p in d.glob("*.sv") if p != pkg)
 
@@ -105,6 +115,9 @@ def synthesize(design: str, target: str = "generic", harness: bool = False,
         # system: defer elaboration so the program file is set before $readmemh runs
         f"read_verilog -defer {verilog}" if system else f"read_verilog {verilog}",
         *([f'chparam -set PROGRAM_FILE "{Path(program).resolve()}" cpu_top'] if system else []),
+        # variant parameters: on cpu_top in system mode (it passes them down), else on cpu_core
+        *[f"chparam -set {k} {v} {'cpu_top' if system else 'cpu_core'}"
+          for k, v in VARIANTS[design][1].items()],
         TARGETS[target].format(top=top),
         # the harness keeps the core as its own module during synthesis; merge it
         # afterwards so the stats and the depth walk see one netlist

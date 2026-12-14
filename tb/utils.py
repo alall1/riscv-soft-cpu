@@ -28,10 +28,12 @@ CORE_PATHS = {
         "regs": "u_core.u_id_stage.u_reg_file.regs_r",
     },
 }
+CORE_PATHS["pipelined-fwd"] = CORE_PATHS["pipelined"]
 
 
 def design() -> str:
-    """Which RTL tree this simulation was built from ('single-cycle' or 'pipelined')."""
+    """Which core variant this simulation was built from ('single-cycle', 'pipelined'
+    or 'pipelined-fwd')."""
     return os.environ.get("DESIGN", "single-cycle")
 
 

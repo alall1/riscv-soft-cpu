@@ -4,13 +4,17 @@
                   RTL so the Python side can never drift from the package.
 * ``alu_model`` - golden model of ``alu.sv``.
 * ``RV32ISim``  - tiny instruction-set simulator for the RV32I subset the cores implement,
-                  used as the golden reference for whole-program tests.
+                  used as the golden reference for whole-program tests. It records the
+                  dynamic instruction trace.
+* ``expected_cycles`` - cycle count of each core variant for a trace, from a timing
+                  model of its pipeline, so the testbench can check cycle counts exactly.
 """
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 from utils import RTL_DIR
@@ -104,6 +108,17 @@ def load_hex(path: Path) -> list[int]:
 # ---------------------------------------------------------------------------
 # Instruction-set simulator
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Retired:
+    """One executed instruction, as the hazard logic sees it."""
+    pc: int
+    insn: int
+    rd: int             # destination register, 0 if none
+    srcs: tuple         # source registers the instruction reads (as control_unit's uses_rs1/2), x0 dropped
+    load: bool
+    redirect: bool      # the pipeline redirects in EX: every jal/jalr, taken branches
+
+
 class RV32ISim:
     """Architectural model of the RV32I subset implemented by the cores.
 
@@ -118,6 +133,7 @@ class RV32ISim:
         self.regs = [0] * 32
         self.pc = 0
         self.retired = 0
+        self.trace: list[Retired] = []
 
     # -- memory ---------------------------------------------------------
     def _check(self, addr: int, size: int) -> None:
@@ -167,6 +183,11 @@ class RV32ISim:
 
         next_pc = u32(self.pc + 4)
         wb = None
+        rs1_i, rs2_i = (ins >> 15) & 0x1F, (ins >> 20) & 0x1F
+        reads = {d.OPCODE_RTYPE: (rs1_i, rs2_i), d.OPCODE_STYPE: (rs1_i, rs2_i),
+                 d.OPCODE_BTYPE: (rs1_i, rs2_i), d.OPCODE_ITYPE: (rs1_i,),
+                 d.OPCODE_LOADS: (rs1_i,), d.OPCODE_JALR: (rs1_i,)}.get(op, ())
+        redirect = op in (d.OPCODE_JAL, d.OPCODE_JALR)
 
         if op == d.OPCODE_RTYPE:
             ctrl = {
@@ -192,6 +213,7 @@ class RV32ISim:
                     6: d.ALU_BLTU, 7: d.ALU_BGEU}[f3]
             if alu_model(ctrl, rs1, rs2)[1]:
                 next_pc = u32(self.pc + imm_b)
+                redirect = True
         elif op == d.OPCODE_JAL:
             wb, next_pc = u32(self.pc + 4), u32(self.pc + imm_j)
         elif op == d.OPCODE_JALR:
@@ -205,6 +227,8 @@ class RV32ISim:
 
         if wb is not None and rd != 0:
             self.regs[rd] = wb
+        self.trace.append(Retired(self.pc, ins, rd if wb is not None else 0,
+                                  tuple(r for r in reads if r), op == d.OPCODE_LOADS, redirect))
         self.pc = next_pc
         self.retired += 1
         return True
@@ -214,3 +238,54 @@ class RV32ISim:
             if not self.step():
                 return self
         raise TimeoutError(f"no ebreak within {max_steps} instructions")
+
+
+# ---------------------------------------------------------------------------
+# Cycle model
+# ---------------------------------------------------------------------------
+# Cycles from the end of reset until debug_halt_o, as utils.run_program counts them.
+#
+# Pipelined: instruction j enters EX at cycle e_j. In order, one per cycle:
+#   e_j >= e_{j-1} + 1, and + 2 more after a redirect (IF/ID and ID/EX flushed).
+# A read of register r produced by the latest older writer k adds, per variant:
+#   pipelined          e_j >= e_k + 3   ID may read r once k is in WB (register
+#                                       file write-through), so 2 bubbles at
+#                                       distance 1 and 1 bubble at distance 2.
+#   pipelined-fwd      e_j >= e_k + 2   if k is a load (1 bubble at distance 1),
+#                                       none otherwise (forwarded from MEM/WB).
+#   pipelined-fwd-mem  no constraint    hypothetical: load data forwarded from
+#                                       MEM straight out of the RAM (not built).
+# ebreak (the last entry) halts when it reaches WB, e + 2.
+#
+# Single-cycle: one cycle per instruction, two per load, plus one after reset
+# (the instruction RAM was fetching during reset); halts when ebreak is fetched.
+PIPE_OFFSET = 4     # first EX at cycle 2 after reset, ebreak in WB 2 cycles after its EX
+
+
+def expected_cycles(trace: list[Retired], variant: str) -> int:
+    if variant == "single-cycle":
+        return len(trace) + sum(r.load for r in trace)     # trace includes the ebreak
+    if variant not in ("pipelined", "pipelined-fwd", "pipelined-fwd-mem"):
+        raise ValueError(variant)
+    ex = []
+    last_writer: dict[int, int] = {}
+    for j, r in enumerate(trace):
+        e = 0 if j == 0 else ex[j - 1] + 1 + (2 if trace[j - 1].redirect else 0)
+        for src in r.srcs:
+            k = last_writer.get(src)
+            if k is None:
+                continue
+            if variant == "pipelined":
+                e = max(e, ex[k] + 3)
+            elif variant == "pipelined-fwd" and trace[k].load:
+                e = max(e, ex[k] + 2)
+        ex.append(e)
+        if r.rd:
+            last_writer[r.rd] = j
+    return ex[-1] + PIPE_OFFSET
+
+
+def program_trace(words: list[int]) -> tuple["RV32ISim", list[Retired]]:
+    """Run a program on the ISS; return it and its trace with the final ebreak appended."""
+    sim = RV32ISim(words).run()
+    return sim, sim.trace + [Retired(sim.pc, EBREAK, 0, (), False, False)]

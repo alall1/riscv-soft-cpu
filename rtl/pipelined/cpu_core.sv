@@ -1,6 +1,16 @@
 // 5-stage pipelined RV32I core (IF, ID, EX, MEM, WB).
-// Branches/jumps resolve in EX; RAW hazards stall in ID (no forwarding);
-// the register file bypasses WB -> ID ("half-cycle WB").
+// Branches/jumps resolve in EX; the register file bypasses WB -> ID
+// ("half-cycle WB"). RAW hazards depend on FORWARDING:
+//
+//   * FORWARDING = 0: the instruction in ID stalls until its producers have
+//     reached WB (up to 2 bubbles per dependency).
+//   * FORWARDING = 1: EX operands are forwarded from MEM (EX/MEM) and WB
+//     (MEM/WB); the only stall left is one bubble for a load followed directly
+//     by an instruction that reads the loaded register. The forwarding
+//     decision is made in ID and registered, so EX only has the operand muxes.
+//
+// Both builds have the same ports and the same pipeline; only the hazard unit,
+// the forwarding unit and two operand muxes differ, so they compare fairly.
 //
 // Instruction and data memories live outside the core (see cpu_top.sv) and are
 // reached through the imem_* / dmem_* ports, so that synthesizing cpu_core alone
@@ -15,7 +25,9 @@
 //     then enters MEM/WB as before. Stores are written on the same edge.
 module cpu_core
     import cpu_defs_pkg::*;
-(
+#(
+    parameter bit FORWARDING = 1'b0
+) (
     input  logic        clk_i,
     input  logic        rst_i,
 
@@ -65,6 +77,8 @@ module cpu_core
     logic [31:0] id_rs2_data_w;
     logic [4:0]  id_rd_addr_w;
     logic [31:0] id_imm_w;
+    fwd_sel_t    id_rs1_sel_w;
+    fwd_sel_t    id_rs2_sel_w;
 
     logic        id_reg_write_w;
     logic        id_alu_src_imm_w;
@@ -84,6 +98,12 @@ module cpu_core
     // ------------------------------------------------------------------
     logic [31:0] ex_rs1_data_w;
     logic [31:0] ex_rs2_data_w;
+    /* verilator lint_off UNUSEDSIGNAL */
+    fwd_sel_t    ex_rs1_sel_w;      // operand forwarding selects (used with FORWARDING only)
+    fwd_sel_t    ex_rs2_sel_w;
+    /* verilator lint_on UNUSEDSIGNAL */
+    logic [31:0] ex_rs1_fwd_w;      // operands after forwarding
+    logic [31:0] ex_rs2_fwd_w;
     logic [4:0]  ex_rd_addr_w;
     logic [31:0] ex_imm_w;
     logic [31:0] ex_pc_w;
@@ -198,6 +218,26 @@ module cpu_core
         .mem_op_o       (id_mem_op_w)
     );
 
+    // operand forwarding, decided in ID and registered in ID/EX (see forwarding_unit)
+    if (FORWARDING) begin : g_forwarding_unit
+        forwarding_unit u_forwarding_unit (
+            .id_rs1_addr_i   (id_rs1_addr_w),
+            .id_rs2_addr_i   (id_rs2_addr_w),
+            .id_uses_rs1_i   (id_uses_rs1_w),
+            .id_uses_rs2_i   (id_uses_rs2_w),
+            .ex_rd_addr_i    (ex_rd_addr_w),
+            .ex_reg_write_i  (ex_reg_write_w),
+            .ex_mem_read_i   (ex_mem_read_w),
+            .mem_rd_addr_i   (mem_rd_addr_w),
+            .mem_reg_write_i (mem_reg_write_w),
+            .rs1_sel_o       (id_rs1_sel_w),
+            .rs2_sel_o       (id_rs2_sel_w)
+        );
+    end else begin : g_no_forwarding_unit
+        assign id_rs1_sel_w = FWD_NONE;
+        assign id_rs2_sel_w = FWD_NONE;
+    end
+
     id_ex_reg u_id_ex_reg (
         .clk_i            (clk_i),
         .rst_i            (rst_i),
@@ -205,6 +245,8 @@ module cpu_core
 
         .id_rs1_data_i    (id_rs1_data_w),
         .id_rs2_data_i    (id_rs2_data_w),
+        .id_rs1_sel_i     (id_rs1_sel_w),
+        .id_rs2_sel_i     (id_rs2_sel_w),
         .id_rd_addr_i     (id_rd_addr_w),
         .id_imm_i         (id_imm_w),
         .id_pc_i          (id_pc_w),
@@ -213,6 +255,8 @@ module cpu_core
 
         .ex_rs1_data_o    (ex_rs1_data_w),
         .ex_rs2_data_o    (ex_rs2_data_w),
+        .ex_rs1_sel_o     (ex_rs1_sel_w),
+        .ex_rs2_sel_o     (ex_rs2_sel_w),
         .ex_rd_addr_o     (ex_rd_addr_w),
         .ex_imm_o         (ex_imm_w),
         .ex_pc_o          (ex_pc_w),
@@ -249,9 +293,30 @@ module cpu_core
     // ==================================================================
     // EX
     // ==================================================================
+    // operand muxes: the selects come from ID/EX
+    if (FORWARDING) begin : g_forwarding
+        // From MEM only the ALU result is forwarded (never a load or a jump
+        // link, see forwarding_unit); from WB the full writeback value.
+        always_comb begin
+            unique case (ex_rs1_sel_w)
+                FWD_MEM: ex_rs1_fwd_w = mem_alu_result_w;
+                FWD_WB:  ex_rs1_fwd_w = wb_rd_wdata_w;
+                default: ex_rs1_fwd_w = ex_rs1_data_w;
+            endcase
+            unique case (ex_rs2_sel_w)
+                FWD_MEM: ex_rs2_fwd_w = mem_alu_result_w;
+                FWD_WB:  ex_rs2_fwd_w = wb_rd_wdata_w;
+                default: ex_rs2_fwd_w = ex_rs2_data_w;
+            endcase
+        end
+    end else begin : g_no_forwarding
+        assign ex_rs1_fwd_w = ex_rs1_data_w;
+        assign ex_rs2_fwd_w = ex_rs2_data_w;
+    end
+
     ex_stage u_ex_stage (
-        .rs1_data_i        (ex_rs1_data_w),
-        .rs2_data_i        (ex_rs2_data_w),
+        .rs1_data_i        (ex_rs1_fwd_w),
+        .rs2_data_i        (ex_rs2_fwd_w),
         .imm_i             (ex_imm_w),
         .pc_i              (ex_pc_w),
         .alu_src_imm_i     (ex_alu_src_imm_w),
@@ -269,7 +334,7 @@ module cpu_core
     dmem_request u_dmem_request (
         .clk_i        (clk_i),
         .addr_i       (ex_alu_result_w),
-        .store_data_i (ex_rs2_data_w),
+        .store_data_i (ex_rs2_fwd_w),
         .mem_read_i   (ex_mem_read_w),
         .mem_write_i  (ex_mem_write_w),
         .mem_op_i     (ex_mem_op_w),
@@ -356,7 +421,9 @@ module cpu_core
     // ==================================================================
     // Hazard unit
     // ==================================================================
-    hazard_unit u_hazard_unit (
+    hazard_unit #(
+        .FORWARDING (FORWARDING)
+    ) u_hazard_unit (
         .redirect_taken_i (ex_redirect_taken_w),
 
         .id_rs1_addr_i    (id_rs1_addr_w),
@@ -366,6 +433,7 @@ module cpu_core
 
         .ex_rd_addr_i     (ex_rd_addr_w),
         .ex_reg_write_i   (ex_reg_write_w),
+        .ex_mem_read_i    (ex_mem_read_w),
 
         .mem_rd_addr_i    (mem_rd_addr_w),
         .mem_reg_write_i  (mem_reg_write_w),

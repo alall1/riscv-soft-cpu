@@ -7,7 +7,8 @@
 module cpu_top #(
     parameter string PROGRAM_FILE = "program_file.mem",
     parameter int    IMEM_DEPTH   = 64,     // words
-    parameter int    DMEM_DEPTH   = 64      // words
+    parameter int    DMEM_DEPTH   = 64,     // words
+    parameter bit    FORWARDING   = 1'b0    // pipelined core: forward instead of stalling
 ) (
     input  logic clk_i,
     input  logic rst_i,
@@ -24,7 +25,9 @@ module cpu_top #(
     logic [31:0] dmem_wdata_w;
     logic [31:0] dmem_rdata_w;
 
-    cpu_core u_core (
+    cpu_core #(
+        .FORWARDING (FORWARDING)
+    ) u_core (
         .clk_i        (clk_i),
         .rst_i        (rst_i),
         .imem_addr_o  (imem_addr_w),
