@@ -36,10 +36,14 @@ def load_program(dut, words):
         imem[i].value = w
 
 
-def clear_data_memory(dut):
-    dmem = hier(dut, CORE_PATHS[design()]["dmem"])
-    for i in range(len(dmem)):
-        dmem[i].value = 0
+def clear_state(dut):
+    """Zero data memory and the register file. Neither is cleared by rst_i, and
+    every program in this simulation runs on the same instance."""
+    paths = CORE_PATHS[design()]
+    for key in ("dmem", "regs"):
+        arr = hier(dut, paths[key])
+        for i in range(len(arr)):
+            arr[i].value = 0
 
 
 @cocotb.test()
@@ -48,7 +52,7 @@ async def program(dut, program):
     await settle()     # let $readmemh in the ROM's initial block run first
     words = load_hex(HEX_DIR / f"{program}.mem")
     load_program(dut, words)
-    clear_data_memory(dut)
+    clear_state(dut)
 
     ref = RV32ISim(words).run()
     cycles = await run_program(dut, max_cycles=1000)

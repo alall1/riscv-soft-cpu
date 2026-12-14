@@ -685,7 +685,7 @@ Both cores have the same ports, so they (and a later forwarding version) can be 
 
 | Port | Dir | Width | Purpose |
 |------|-----|-------|---------|
-| `clk_i`, `rst_i` | in | 1 | Clock; synchronous active-high reset |
+| `clk_i`, `rst_i` | in | 1 | Clock; synchronous active-high reset (clears PC and pipeline registers, not the register file) |
 | `imem_addr_o` | out | 32 | PC (byte address) of the instruction being fetched |
 | `imem_rdata_i` | in | 32 | Instruction at `imem_addr_o` (combinational read) |
 | `dmem_addr_o` | out | 32 | Load/store byte address (ALU result) |
@@ -712,10 +712,12 @@ The script converts the SystemVerilog with `sv2v` (Yosys' own frontend rejects e
 
 Area today (Yosys `synth_xilinx`, 7-series):
 
-| Core | Flip-flops | LUTs | CARRY4 |
-|------|-----------:|-----:|-------:|
-| Single-cycle | 1056 | 1802 | 44 |
-| Pipelined | 1558 | 2010 | 44 |
+| Core | Flip-flops | LUTs | LUT RAM (RAM32M) | CARRY4 |
+|------|-----------:|-----:|-----------------:|-------:|
+| Single-cycle | 32 | 827 | 12 | 44 |
+| Pipelined | 534 | 1143 | 12 | 44 |
+
+The register file has no reset, so it maps to 12 LUT-RAM primitives instead of about 990 flip-flops and a 32-to-1 read mux per port; with the reset, the cores were 1056 FF / 1802 LUT and 1558 FF / 2010 LUT. Use a real target (`xilinx`, `ice40`, `ecp5`) for area numbers: the `generic` target has no RAM primitives, so it always builds the register file from flip-flops.
 
 These are out-of-context numbers: the core has about 170 I/O pins, which is fine for measuring the core but too many to bring to board pins. Yosys does not report Fmax; that needs place and route (nextpnr for iCE40/ECP5, or Vivado for Xilinx parts).
 

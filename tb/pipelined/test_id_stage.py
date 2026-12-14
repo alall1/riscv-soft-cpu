@@ -62,9 +62,8 @@ async def write_reg(dut, rd, data):
 @cocotb.test()
 async def decode(dut):
     start_clock(dut.clk_i)
-    drive(dut, rst_i=1, instr_i=0x0000_0013, wb_rd_wdata_i=0, wb_rd_addr_i=0, wb_reg_write_i=0)
+    drive(dut, instr_i=0x0000_0013, wb_rd_wdata_i=0, wb_rd_addr_i=0, wb_reg_write_i=0)
     await tick(dut.clk_i)
-    dut.rst_i.value = 0
 
     for rd, data in REGS.items():
         await write_reg(dut, rd, data)

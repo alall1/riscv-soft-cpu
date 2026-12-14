@@ -106,7 +106,8 @@ def test_lint(design: str, top: str) -> None:
 @pytest.mark.parametrize("design", BOTH)
 def test_synth_not_pruned(design: str) -> None:
     """Synthesizing cpu_core alone must keep the datapath: at least the 31x32
-    register file plus the PC in flops, and thousands of logic cells. Before the
+    register file plus the PC in flops (the generic target has no RAM cells, so
+    the register file becomes flops), and thousands of logic cells. Before the
     memories moved out of the core, Yosys reduced the pipelined core to 26 cells."""
     sys.path.insert(0, str(REPO / "syn"))
     import synth

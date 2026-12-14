@@ -3,7 +3,6 @@ module id_stage
     import cpu_defs_pkg::*;
 (
     input  logic        clk_i,
-    input  logic        rst_i,
 
     input  logic [31:0] instr_i,
 
@@ -43,7 +42,6 @@ module id_stage
 
     reg_file u_reg_file (
         .clk_i       (clk_i),
-        .rst_i       (rst_i),
         .reg_write_i (wb_reg_write_i),
         .rs1_addr_i  (instr_i[19:15]),
         .rs2_addr_i  (instr_i[24:20]),

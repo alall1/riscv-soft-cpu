@@ -171,7 +171,6 @@ module cpu_core
     // ==================================================================
     id_stage u_id_stage (
         .clk_i          (clk_i),
-        .rst_i          (rst_i),
         .instr_i        (id_instr_w),
         .wb_rd_wdata_i  (wb_rd_wdata_w),
         .wb_rd_addr_i   (wb_rd_addr_w),

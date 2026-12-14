@@ -119,7 +119,6 @@ module cpu_core
 
     reg_file u_reg_file (
         .clk_i       (clk_i),
-        .rst_i       (rst_i),
         .reg_write_i (reg_write_w),
         .rs1_addr_i  (instr_w[19:15]),
         .rs2_addr_i  (instr_w[24:20]),

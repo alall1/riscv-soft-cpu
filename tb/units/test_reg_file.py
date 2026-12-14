@@ -3,13 +3,15 @@ import cocotb
 from utils import design, drive, expect, settle, start_clock, tick
 
 
-async def init(dut):
+async def init(dut, check_zero: bool = True):
+    """No reset port: registers start at zero from the initial block. State carries
+    over between tests in the same simulation, so only the first test checks it."""
     start_clock(dut.clk_i)
-    drive(dut, rst_i=1, reg_write_i=0, rs1_addr_i=0, rs2_addr_i=1, rd_addr_i=0, rd_wdata_i=0x10)
+    drive(dut, reg_write_i=0, rs1_addr_i=0, rs2_addr_i=1, rd_addr_i=0, rd_wdata_i=0x10)
     await tick(dut.clk_i)
-    expect(dut.rs1_data_o, 0, ctx="after reset x0")
-    expect(dut.rs2_data_o, 0, ctx="after reset x1")
-    dut.rst_i.value = 0
+    if check_zero:
+        expect(dut.rs1_data_o, 0, ctx="initial x0")
+        expect(dut.rs2_data_o, 0, ctx="initial x1")
 
 
 @cocotb.test()
@@ -36,7 +38,7 @@ async def read_write(dut):
 async def wb_bypass(dut):
     """Pipelined reg_file only: a read of the register being written returns the new
     data in the same cycle (the "half-cycle WB" bypass)."""
-    await init(dut)
+    await init(dut, check_zero=False)
     drive(dut, reg_write_i=1, rd_addr_i=5, rd_wdata_i=0xCAFE_F00D, rs1_addr_i=5, rs2_addr_i=5)
     await settle()
     expect(dut.rs1_data_o, 0xCAFE_F00D, ctx="bypass rs1 before the write edge")
