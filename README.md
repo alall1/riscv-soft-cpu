@@ -704,22 +704,52 @@ For waveform debugging, the internal signals (`id_*_w`, `ex_*_w`, ...) are still
 ## Synthesis
 
 ```bash
-python3 syn/synth.py single-cycle                  # generic gates
-python3 syn/synth.py pipelined --target xilinx     # also: ice40, ecp5
+python3 syn/synth.py single-cycle                          # generic gates
+python3 syn/synth.py pipelined --target xilinx             # also: ice40, ecp5
+python3 syn/synth.py pipelined --target ice40 --harness    # netlist for place and route
 ```
 
-The script converts the SystemVerilog with `sv2v` (Yosys' own frontend rejects enum-typed ports and packages), synthesizes `cpu_core` only, and writes the netlist and cell statistics to `syn/out/<design>/<target>/`.
+The script converts the SystemVerilog with `sv2v` (Yosys' own frontend rejects enum-typed ports and packages), synthesizes `cpu_core` only, and writes the netlist (`.v` and `.json`) and cell statistics to `syn/out/<design>/<target>[-harness]/`.
 
-Area today (Yosys `synth_xilinx`, 7-series):
+### What keeps the core from being optimized away
 
-| Core | Flip-flops | LUTs | LUT RAM (RAM32M) | CARRY4 |
-|------|-----------:|-----:|-----------------:|-------:|
-| Single-cycle | 32 | 827 | 12 | 44 |
-| Pipelined | 534 | 1143 | 12 | 44 |
+Nothing extra is needed beyond the memory ports in the [Core Interface](#core-interface). Synthesis keeps a cell only if it can affect an output. With the ports:
 
-The register file has no reset, so it maps to 12 LUT-RAM primitives instead of about 990 flip-flops and a 32-to-1 read mux per port; with the reset, the cores were 1056 FF / 1802 LUT and 1558 FF / 2010 LUT. Use a real target (`xilinx`, `ice40`, `ecp5`) for area numbers: the `generic` target has no RAM primitives, so it always builds the register file from flip-flops.
+* `imem_rdata_i` is unknown to synthesis, so every opcode, the whole decoder and every control path must be kept. This is the port that matters most: with the program in a constant ROM, Yosys folded the decoder down to the handful of instructions in the test program.
+* `dmem_rdata_i` keeps the load path (extension, writeback mux) alive.
+* `dmem_addr_o` and `dmem_wdata_o` make the ALU result and every register value observable, so the ALU and register file are kept.
+* `imem_addr_o` makes the PC, branch comparison and target adders observable.
+* `dmem_read_o`, `dmem_write_o`, `dmem_op_o` keep the load/store control decode; `debug_halt_o` keeps the `ebreak` path.
 
-These are out-of-context numbers: the core has about 170 I/O pins, which is fine for measuring the core but too many to bring to board pins. Yosys does not report Fmax; that needs place and route (nextpnr for iCE40/ECP5, or Vivado for Xilinx parts).
+Checked by comparing flip-flops before and after Yosys' optimization passes: every pipeline register survives in both cores. The only bits that disappear are merged, not lost: `mem_to_reg` is always equal to `mem_read`, so the two share a flop, and the ID/EX `rs1`/`rs2` registers are folded into the register file's read port (they come back as flip-flops on targets whose RAM reads combinationally).
+
+### Area
+
+Area comes from `cpu_core` alone, out of context (Xilinx runs with `-noiopad`, so I/O buffers are not counted):
+
+| Core | Target | Flip-flops | LUTs | LUT RAM | BRAM | Carry |
+|------|--------|-----------:|-----:|--------:|-----:|------:|
+| Single-cycle | xilinx (7-series) | 32 | 837 | 12 RAM32M | 0 | 44 CARRY4 |
+| Pipelined | xilinx (7-series) | 534 | 1143 | 12 RAM32M | 0 | 44 CARRY4 |
+| Single-cycle | ice40 | 1056 | 2861 | – | 0 | 122 |
+| Pipelined | ice40 | 505 | 1147 | – | 4 SB_RAM40_4K | 122 |
+| Single-cycle | ecp5 | 32 | 2251 | 32 DPR16X4 | 0 | 63 CCU2C |
+| Pipelined | ecp5 | 534 | 1190 | 32 DPR16X4 | 0 | 63 CCU2C |
+
+The register file has no reset, so it maps to LUT RAM instead of about 990 flip-flops and a 32-to-1 read mux per port; with the reset, the cores were 1056 FF / 1802 LUT and 1558 FF / 2010 LUT on Xilinx. iCE40 has no LUT RAM and its BRAM reads synchronously, so the single-cycle core (which reads the register file combinationally) gets a flip-flop register file there, while the pipelined core absorbs its ID/EX register into BRAM. The `generic` target has no RAM primitives, so it always builds the register file from flip-flops; do not use it for area.
+
+### Timing
+
+Yosys has no timing model, so it cannot give Fmax. The script reports a proxy instead: the most LUT levels on any path between flops, BRAMs and ports (a LUT-RAM read counts as one level; carry chains and MUXF7/8 count as zero, so adders are under-weighted). Both cores are 8 levels on Xilinx and ECP5; on iCE40 the single-cycle core is 17 (its flip-flop register file adds a 32-to-1 mux) and the pipelined core 14.
+
+For a real Fmax, place and route the `--harness` netlist. `syn/timing_harness.sv` wraps the core so that:
+
+* every core input comes from a flop and every core output goes into a flop, so every path through the core is register to register and Fmax is the core's own, not a function of I/O constraints;
+* the 64 input bits are filled from a shift register on one pin and the 102 output bits are folded into a rotating signature register read out on one pin, so the design needs 4 pins (`clk_i`, `rst_i`, `scan_i`, `scan_o`) instead of about 170, and synthesis still cannot remove any core logic.
+
+The harness adds 269 flip-flops and about 100 LUTs (the signature XORs), so take area from the core alone. The core is kept as its own module while the harness is synthesized, so the harness flops cannot be absorbed into it.
+
+Limit of both numbers: the memories are outside the core, so their read time is not in any path. That is close to right for the pipelined core, where each memory read has its own stage. For the single-cycle core it is not: its real critical path is PC → instruction memory → decode → register file → ALU → data memory → register file, and here it is cut into pieces at the memory ports. That is why the single-cycle core shows the same depth as the pipelined one on Xilinx, and its measured Fmax will be optimistic by roughly two memory reads. A fair single-cycle vs pipelined Fmax comparison needs the memories in the measured design.
 
 ---
 

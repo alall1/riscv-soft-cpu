@@ -115,3 +115,22 @@ def test_synth_not_pruned(design: str) -> None:
     s = synth.summary(synth.synthesize(design, "generic"))
     assert s["flops"] >= 31 * 32 + 31, s
     assert s["cells"] >= 3000, s
+
+
+@pytest.mark.skipif(not (shutil.which("sv2v") and shutil.which("yosys")), reason="needs sv2v and yosys")
+@pytest.mark.parametrize("design", BOTH)
+def test_synth_harness_keeps_core(design: str) -> None:
+    """The timing harness must contain the whole core and nothing it can fold
+    away: its flops are the core's plus 64 input, 1 reset, 102 output and 102
+    signature flops, and its LUTs at least the core's. On Xilinx the core alone
+    must have no I/O buffers (out-of-context area)."""
+    sys.path.insert(0, str(REPO / "syn"))
+    import synth
+
+    core = synth.summary(synth.synthesize(design, "xilinx"))
+    harness = synth.summary(synth.synthesize(design, "xilinx", harness=True))
+    assert not any(t.endswith("BUF") for t in core["by_type"]), core["by_type"]
+    assert harness["flops"] == core["flops"] + 64 + 1 + 102 + 102, (core, harness)
+    assert harness["luts"] >= core["luts"], (core, harness)
+    assert harness["lutram"] == core["lutram"], (core, harness)
+    assert core["logic_depth"] and harness["logic_depth"], (core, harness)
