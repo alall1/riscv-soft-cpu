@@ -860,6 +860,37 @@ Estimated runtime = measured cycles / median `cpu_top` Fmax, in µs (cycles in b
 * The harness and `cpu_top` give nearly the same Fmax, so the memory timing is not what limits any of the cores.
 * The single-cycle core is 2.5x the logic cells of the pipelined one: iCE40 has no LUT RAM, so its combinationally read register file is 992 flip-flops and two 32-to-1 muxes.
 
+### Running on the iCEBreaker
+
+`rtl/board/icebreaker_top.sv` puts one core and its BRAM memories on the board and runs one program over and over. Each run holds the core in reset for 4 cycles, then counts clock edges until `ebreak` (the same count the simulation makes) and folds every store into a 32-bit signature. A run passes when both match the values computed from the reference model and built into the bitstream, so a core that computes a wrong value, takes a wrong path or hangs at that clock is caught. The clock comes from the iCE40 PLL, so the same design can be built at many frequencies. `tb/fpga/test_icebreaker_top.py` simulates the top and checks that it reports PASS (part of the pytest suite).
+
+```bash
+.venv/bin/python syn/board.py pipelined --mhz 12 24 36            # one bitstream per clock
+.venv/bin/python syn/board.py --all --mhz 12 16.5 20.25 24 27.75 31.5 36 42 48
+openFPGALoader -b icebreaker syn/out/board/pipelined/fwd_loop_test-24.000MHz/icebreaker.bin
+python3 syn/board_monitor.py --manifest syn/out/board/pipelined/fwd_loop_test-24.000MHz/manifest.json
+```
+
+The default program is `fwd_loop_test` (`--program` picks another; it must write data memory before reading it, because memory is not cleared between runs). Each build directory has `icebreaker.bin` and a `manifest.json` with the clock, PLL settings, static Fmax and expected values. Bitstreams are built whatever their timing: above the static Fmax they are out of spec on purpose, so the sweep can find where the hardware fails. Board utilization: single-cycle 92% of the logic cells, pipelined 45%, pipelined + fwd 48% (the checker and UART add about 770 cells).
+
+**What you should see** after flashing a 12 MHz build:
+
+* `LED1` on the snap-off board blinks about once a second (the clock runs). `LED2` toggles every 65,536 runs, every few seconds.
+* The green LED (`LEDG_N`) is on and the red one off: at least one run, no failures. `LED3` (cycle count right) and `LED4` (signature right) are on; `LED5` (a run timed out) is off.
+* On the second FTDI channel (`/dev/cu.usbserial-…1`, 115200 8N1), twice a second:
+  `runs=0000A1B2 fails=00000000 cyc=000004CB/000004CB sig=70632823/70632823 PASS`
+  (hex; cycles and signature as last run / expected). Expected cycles for `fwd_loop_test`: single-cycle `2EA` (746), pipelined `4CB` (1227), pipelined + fwd `439` (1081); the signature is `70632823` on all three.
+* The user button (`BTN_N`) clears the counters.
+
+**What to measure and how:**
+
+1. **Cycles to completion.** The `cyc` field. It must equal the simulation's count exactly (it is the same count, and the expected value in the line comes from the timing model). A mismatch at a clock where the run otherwise passes means the board and the simulation disagree, which is a bug, not a timing failure.
+2. **The real clock.** `board_monitor.py` measures runs per second on the host; since a run takes `cycles + 21` clocks, that gives the frequency the board actually ran at, a check that the PLL made what the build asked for. Let it run a minute; the estimate tightens with time.
+3. **The highest clock that passes.** Flash the sweep from low to high for each core and watch each for at least a few minutes (millions of runs): `python3 syn/board_monitor.py --seconds 300 --manifest …`. The highest clock with zero failures is that board's Fmax at room temperature. Expect it to be above nextpnr's static Fmax, which assumes worst-case silicon, voltage and temperature; how far above is what you are measuring. Failure looks like the red LED, `fails` counting up, `LED3`/`LED4` going out, or `LED5` (a hang). If the UART output itself turns to garbage, the checker logic is failing too and that build tells you nothing beyond "too fast".
+4. **Runtime.** Hardware runtime = cycles / highest passing clock. Compare the three cores with that, and against the static estimate in [Place and route](#place-and-route-icebreaker-ice40up5k-sg48). The ranking can change only if one core has more margin over its static Fmax than another.
+
+Caveats: the measured Fmax is for one board at one temperature, with no guard band; do not quote it as a spec. `openFPGALoader -b icebreaker` writes the SPI flash, so the last build flashed starts again at power-up.
+
 ---
 
 ## Design Decisions

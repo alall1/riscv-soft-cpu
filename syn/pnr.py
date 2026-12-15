@@ -110,8 +110,11 @@ def pack(asc: Path, bin_path: Path | None = None) -> Path:
     return bin_path
 
 
-def fmax_of(report: dict, clock: str = "clk_i") -> float:
-    """Achieved Fmax (MHz) of the clock whose net name starts with `clock`."""
+def fmax_of(report: dict, clock: str | None = "clk_i") -> float:
+    """Achieved Fmax (MHz) of the clock whose net name starts with `clock`, or
+    of the design's only clock when `clock` is None."""
+    if clock is None and len(report["fmax"]) == 1:
+        return next(iter(report["fmax"].values()))["achieved"]
     for net, v in report["fmax"].items():
         if net.startswith(clock):
             return v["achieved"]

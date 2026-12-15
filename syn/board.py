@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Build iCEBreaker v1.1b bitstreams of rtl/board/icebreaker_top.sv.
 
-    python3 syn/board.py pipelined-fwd                       # 12 MHz, fwd_loop_test
-    python3 syn/board.py single-cycle --mhz 12 18 24 30      # one bitstream per clock
-    python3 syn/board.py --all --mhz 12 24 36 48 --program tests/hex/checksum_test.mem
+    .venv/bin/python syn/board.py pipelined-fwd                       # 12 MHz, fwd_loop_test
+    .venv/bin/python syn/board.py single-cycle --mhz 12 18 24 30      # one bitstream per clock
+    .venv/bin/python syn/board.py --all --mhz 12 24 36 48 --program tests/hex/checksum_test.mem
     openFPGALoader -b icebreaker syn/out/board/pipelined-fwd/fwd_loop_test-12.000MHz/icebreaker.bin
 
 Each bitstream runs one core on one program in a loop and checks every run
@@ -154,9 +154,8 @@ def build(design: str, program: Path = DEFAULT_PROGRAM, mhz: float = OSC_MHZ, se
     ])
     subprocess.run(["yosys", "-q", "-l", str(out / "yosys.log"), "-p", script], check=True)
 
-    rep = pnr.place_and_route(out / "netlist.json", pnr.BOARD_PCF, out, freq_mhz=pll["mhz"], seed=seed,
-                              extra=["--timing-allow-fail"])
-    fmax = pnr.fmax_of(rep, "clk")
+    rep = pnr.place_and_route(out / "netlist.json", pnr.BOARD_PCF, out, freq_mhz=pll["mhz"], seed=seed)
+    fmax = pnr.fmax_of(rep, None)
     bin_path = pnr.pack(Path(rep["asc"]), out / "icebreaker.bin")
     manifest = {
         "design": design, "program": Path(program).stem, "clock_mhz": pll["mhz"], "pll": pll,

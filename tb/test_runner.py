@@ -25,6 +25,12 @@ RTL = REPO / "rtl"
 HEX = REPO / "tests" / "hex"
 BUILD = REPO / "sim_build"
 
+# Verilator's generated makefile runs helper scripts with whatever `python3` is
+# first on PATH, under the PYTHONPATH cocotb sets for this interpreter. Put this
+# interpreter's directory first, so a different system python3 (Homebrew links
+# a newer one when another formula depends on it) cannot break the builds.
+os.environ["PATH"] = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
+
 # Core variants: name -> (RTL folder, parameters of the top level). The two
 # pipelined variants are the same RTL; FORWARDING switches the hazard handling.
 VARIANTS = {
