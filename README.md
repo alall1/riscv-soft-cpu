@@ -820,6 +820,46 @@ For a real Fmax, place and route either:
 * `--system`: the whole `cpu_top` with BRAMs and 3 pins (`clk_i`, `rst_i`, `debug_halt_o`). This includes the BRAM timing and is the fair single-cycle vs pipelined comparison.
 * `--harness`: `syn/timing_harness.sv` around `cpu_core`. Every core input comes from a flop and every core output goes into a flop, so every path is register to register. The 64 input bits are filled from a shift register on one pin and the 103 output bits are folded into a rotating signature register read out on one pin, so it needs 4 pins (`clk_i`, `rst_i`, `scan_i`, `scan_o`) and synthesis still cannot remove any core logic. Use it to time the core without the RAMs' clock-to-out and setup. It adds 271 flip-flops and about 100 LUTs, so take area from the core alone.
 
+### Place and route (iCEBreaker, iCE40UP5K-SG48)
+
+```bash
+brew install nextpnr-ice40 icestorm                          # nextpnr-ice40 0.11.1, icestorm 1.2
+python3 syn/pnr.py pipelined                                 # cpu_top, 1 placer seed
+python3 syn/pnr.py --all --seeds 5 --runtime                 # all variants, runtime = cycles / Fmax
+python3 syn/pnr.py --all --seeds 5 --harness                 # core alone in the timing harness
+```
+
+`syn/pnr.py` runs `synth.py --target ice40` (`--system` unless `--harness`), then `nextpnr-ice40 --up5k --package sg48` once per placer seed, and reports the median, min and max Fmax, utilization and the worst path. Ports go on real iCEBreaker pins from the official pcf (`syn/boards/icebreaker.pcf`), so every run is a legal board placement. The timing target defaults to 100 MHz so the placer works on every path; the achieved Fmax is reported either way. Outputs are in `syn/out/<design>/ice40-{system,harness}/`.
+
+Results (nextpnr-ice40 0.11.1, Yosys 0.68, seeds 1-5, Fmax in MHz as median (min-max)):
+
+| Variant | Fmax, cpu_top | Fmax, harness | Logic cells | BRAM | Worst path (seed 1) |
+|---|---:|---:|---:|---:|---|
+| Single-cycle | 13.7 (13.6-14.1) | 13.8 (13.4-14.1) | 4079 / 5280 (77%) | 4 / 30 | fetch → decode → register file → ALU → register file write, 17 LC levels |
+| Pipelined | 19.2 (18.9-19.6) | 19.6 (19.4-20.4) | 1604 / 5280 (30%) | 8 / 30 | EX operand select → ALU/branch → redirect into IF/ID PC, 43 LC levels with the carry chain |
+| Pipelined + fwd | 17.1 (16.6-17.5) | 17.3 (17.0-17.6) | 1758 / 5280 (33%) | 8 / 30 | MEM/WB → forwarding mux → ALU/branch → redirect into IF/ID, 16 LC levels |
+
+All three fit with room to spare. The seed spread is about ±3%, far smaller than the differences between variants. Routing is 60-75% of every worst path.
+
+Estimated runtime = measured cycles / median `cpu_top` Fmax, in µs (cycles in brackets):
+
+| Program | Single-cycle | Pipelined | Pipelined + fwd |
+|---|---:|---:|---:|
+| `fwd_loop_test` | **54.3** (746) | 63.9 (1227) | 63.1 (1081) |
+| `checksum_test` | **7.7** (106) | 10.1 (194) | 8.8 (151) |
+| `fwd_load_test` | 4.9 (67) | 5.2 (99) | **4.1** (70) |
+| `fwd_branch_test` | **3.4** (47) | 5.6 (108) | 4.3 (74) |
+| `loadstore_test` | 2.1 (29) | 2.0 (39) | **1.5** (26) |
+| `ctrlhazard_test` | 3.9 (54) | **3.5** (67) | 3.9 (67) |
+
+`python3 syn/pnr.py --all --seeds 5 --runtime` prints every program. What the numbers say:
+
+* **The single-cycle core is the fastest on both real kernels** (`fwd_loop_test`, `checksum_test`). Pipelining buys only 1.40x in clock (19.2 vs 13.7 MHz) while costing 1.64x in cycles on `fwd_loop_test`; forwarding wins back cycles (1.45x) but loses 11% of the clock, so the two pipelined builds end up within 1% of each other on the loop.
+* **The pipeline does not cut the critical path where it should.** A 5-stage pipeline should clock at 2-3x a single-cycle core; this one gets 1.4x because a whole EX stage plus the PC update sits in one cycle: operand select (and, with forwarding, the forwarding mux fed from the WB result mux), the 32-bit ALU and branch compare, and then the redirect that steers the PC and IF/ID registers. Registering the redirect (one more cycle of branch penalty) or computing the branch target and compare apart from the ALU would take that path apart; it is the change that decides whether the pipelined core is worth having.
+* **Forwarding costs more clock than it saves on loops.** Its operand mux sits on the critical path; it pays off only on code with back-to-back dependencies and few taken branches (`fwd_alu_test`, `loadstore_test`).
+* The harness and `cpu_top` give nearly the same Fmax, so the memory timing is not what limits any of the cores.
+* The single-cycle core is 2.5x the logic cells of the pipelined one: iCE40 has no LUT RAM, so its combinationally read register file is 992 flip-flops and two 32-to-1 muxes.
+
 ---
 
 ## Design Decisions
@@ -889,7 +929,7 @@ This project demonstrates experience with:
 
 Potential future extensions include:
 
-* Place and route (nextpnr for iCE40/ECP5) to get Fmax, without which the single-cycle vs pipelined vs forwarding comparison is cycles only
+* Shorten the pipelined core's EX → PC redirect path (see [Place and route](#place-and-route-icebreaker-ice40up5k-sg48)): it limits the pipelined builds to 17-19 MHz, which is why they lose to the single-cycle core on runtime
 * Load data forwarded from MEM (no load-use bubble; see the `fwd-mem` column in [Cycle counts](#cycle-counts))
 * Branch prediction or earlier branch resolution (the 2-cycle redirect penalty is the largest cost left with forwarding)
 * Instruction/data cache

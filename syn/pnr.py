@@ -94,7 +94,7 @@ def place_and_route(netlist: Path, pcf: Path, out: Path, freq_mhz: float = 100.0
     asc, report, log = out / f"pnr-{seed}.asc", out / f"report-{seed}.json", out / f"nextpnr-{seed}.log"
     cmd = ["nextpnr-ice40", *DEVICE, "--json", str(netlist), "--pcf", str(pcf),
            "--asc", str(asc), "--report", str(report), "--freq", str(freq_mhz),
-           "--seed", str(seed), "--log", str(log), "--quiet", *(extra or [])]
+           "--seed", str(seed), "--log", str(log), "--quiet", "--timing-allow-fail", *(extra or [])]
     subprocess.run(cmd, check=True)
     r = json.loads(report.read_text())
     r["asc"], r["log"] = str(asc), str(log)
