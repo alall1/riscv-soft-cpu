@@ -29,7 +29,7 @@ module icebreaker_top #(
     parameter bit    FORWARDING   = 1'b0,           // pipelined core only
     parameter bit [31:0] EXP_CYCLES = 32'd0,
     parameter bit [31:0] EXP_SIG    = 32'd0,
-    parameter int    POR_BITS     = 16,             // power-on wait: 2^POR_BITS clocks
+    parameter int    POR_BITS     = 22,             // power-on wait: 2^POR_BITS clocks (~150 ms at 28 MHz)
     parameter int    REPORT_CLKS  = CLK_HZ / 2,     // clocks between UART reports
     // PLL (see ice40_pll.sv)
     parameter bit       USE_PLL      = 1'b0,
