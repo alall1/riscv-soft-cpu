@@ -5,7 +5,7 @@
     python3 syn/board_sweep.py pipelined --seconds 120
     python3 syn/board_sweep.py --soak 900                   # also soak the highest passing clock
 
-For each core it flashes the bitstreams in syn/out/board/<core>/<program>-*MHz/
+For each core it flashes the bitstreams in syn/out/board/<core>/suite-*MHz/
 from the lowest clock up (build them with syn/board.py), runs
 syn/board_monitor.py on each for --seconds, and stops at the first clock that
 fails. Results are appended to syn/out/board/sweep.jsonl and summarized at the
@@ -25,7 +25,7 @@ from pathlib import Path
 SYN = Path(__file__).resolve().parent
 BOARD_OUT = SYN / "out" / "board"
 DESIGNS = ("single-cycle", "pipelined", "pipelined-fwd")
-VERDICT = re.compile(r"verdict: (\w+): (\d+) runs, (\d+) failed, (\d+) garbled lines; cycles (\d+) \(simulation (\d+)\)")
+VERDICT = re.compile(r"verdict: (\w+): (\d+) runs, (\d+) failed, (\d+) garbled lines; (.*)")
 CLOCK = re.compile(r"clock\s+([\d.]+) MHz")
 
 
@@ -47,24 +47,24 @@ def test(build: Path, seconds: float) -> dict:
            "static_fmax_mhz": man["static_fmax_mhz"], "seconds": seconds,
            "measured_clock_mhz": float(clocks[-1]) if clocks else None}
     if v:
-        status, runs, fails, garbled, cyc, sim = v.groups()
-        res.update(status=status, runs=int(runs), fails=int(fails), garbled=int(garbled),
-                   cycles=int(cyc), sim_cycles=int(sim))
+        status, runs, fails, garbled, first = v.groups()
+        res.update(status=status, runs=int(runs), fails=int(fails), garbled=int(garbled), first_failure=first)
     else:
-        res.update(status="NO-REPORT", runs=0, fails=None, garbled=None, cycles=None, sim_cycles=None)
+        res.update(status="NO-REPORT", runs=0, fails=None, garbled=None, first_failure=None)
+    res["mean_cycles"] = man["mean_cycles"]
     res["passed"] = res["status"] == "PASS" and res["garbled"] == 0
     res["tail"] = out.strip().splitlines()[-4:]
     with (BOARD_OUT / "sweep.jsonl").open("a") as f:
         f.write(json.dumps(res) + "\n")
     print(f"  {res['clock_mhz']:7.3f} MHz: {res['status']:9s} runs {res['runs']:>10} fails {res['fails']} "
-          f"cycles {res['cycles']}/{res['sim_cycles']} measured clock {res['measured_clock_mhz']}", flush=True)
+          f"measured clock {res['measured_clock_mhz']}; {res['first_failure']}", flush=True)
     return res
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("designs", nargs="*", choices=DESIGNS, default=list(DESIGNS))
-    ap.add_argument("--program", default="fwd_loop_test")
+    ap.add_argument("--program", default="suite")
     ap.add_argument("--seconds", type=float, default=60)
     ap.add_argument("--min-mhz", type=float, nargs="+", default=[0],
                     help="start at this clock (one value, or one per design)")
@@ -93,7 +93,7 @@ def main() -> int:
         hp, ff = s["highest_pass"], s["first_fail"]
         line = f"  {d:14s} highest pass {hp['clock_mhz']:.3f} MHz" if hp else f"  {d:14s} no clock passed"
         if hp:
-            line += f" ({hp['cycles']} cycles -> {hp['cycles'] / hp['clock_mhz']:.2f} us)"
+            line += f" (mean run {hp['mean_cycles']:.0f} cycles -> {hp['mean_cycles'] / hp['clock_mhz']:.2f} us)"
         line += f", first fail {ff['clock_mhz']:.3f} MHz ({ff['status']})" if ff else ", no failure up to the top clock"
         if s["soak"]:
             line += f"; soak {s['soak']['status']} {s['soak']['runs']} runs"

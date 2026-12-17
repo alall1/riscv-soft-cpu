@@ -193,25 +193,45 @@ def test_hex_matches_asm() -> None:
         assert to_mem(assemble(src.read_text())) == expected, f"{mem.name} does not match {src.name}"
 
 
-@pytest.mark.parametrize("program", ("fwd_loop_test", "checksum_test", "loadstore_test"))
-@pytest.mark.parametrize("design", CORES)
-def test_board_top(design: str, program: str) -> None:
-    """The iCEBreaker top (rtl/board/icebreaker_top.sv), with the expected
-    cycle count and store signature from the reference model as for a
-    bitstream, must report every run as passing over its UART. A slow clock
-    divider (10 clocks per UART bit) and a short power-on wait keep it fast."""
+BOARD_SIM_CASES = 16        # 2 cases per program, so the table wraps (and the generator restarts) early
+BOARD_FAULT_CASE = 5
+
+
+def test_board_suite_table() -> None:
+    """The board's full case table (syn/board.py): every case's result must not
+    depend on the initial registers (suite_cases checks), fit the ROM's 16-bit
+    cycle count, and differ from every other case's signature, so no two cases
+    are the same test."""
     sys.path.insert(0, str(REPO / "syn"))
     import board
 
-    exp = board.expected(design, HEX / f"{program}.mem")
+    for design in CORES:
+        exp = board.suite_expected(design)
+        assert len(exp) == board.N_CASES
+        assert max(c for c, _ in exp) < 1 << 16
+    sigs = [s for _, _, s in board.suite_cases()]
+    assert len(set(sigs)) == len(sigs)
+
+
+@pytest.mark.parametrize("fault", (False, True), ids=("clean", "fault"))
+@pytest.mark.parametrize("design", CORES)
+def test_board_top(design: str, fault: bool) -> None:
+    """The iCEBreaker top (rtl/board/icebreaker_top.sv) with a short table of
+    the board suite (syn/board.py: every program, fresh random data per run,
+    expected values from the reference model, as for a bitstream). Clean: it
+    must report every run as passing over its UART, through the table and
+    past its wrap. Fault: with a bit flipped in every store of one case, it
+    must report exactly that case's runs as failing. A slow clock divider (10
+    clocks per UART bit) and a short power-on wait keep it fast."""
+    sys.path.insert(0, str(REPO / "syn"))
+    import board
+
     cpb = 10
-    build_dir = BUILD / design / f"icebreaker_top-{program}"
-    params = {
-        "PROGRAM_FILE": sv_param(HEX / f"{program}.mem"),
-        "CLK_HZ": 115_200 * cpb, "BAUD": 115_200, "POR_BITS": 3, "REPORT_CLKS": 3000,
-        "FORWARDING": VARIANTS[design][1].get("FORWARDING", 0),
-        "EXP_CYCLES": exp["cycles"], "EXP_SIG": exp["signature"],
-    }
+    build_dir = BUILD / design / f"icebreaker_top-{'fault' if fault else 'clean'}"
+    suite = board.write_suite(design, build_dir / "suite", BOARD_SIM_CASES)
+    pll = board.pll_config(board.OSC_MHZ)
+    params = board.top_params(design, suite, pll, BOARD_FAULT_CASE if fault else -1)
+    params.update({"CLK_HZ": 115_200 * cpb, "BAUD": 115_200, "POR_BITS": 3, "REPORT_CLKS": 3000})
     runner = get_runner("verilator")
     runner.build(
         sources=board.sources(design),
@@ -227,8 +247,9 @@ def test_board_top(design: str, program: str) -> None:
         test_module="fpga.test_icebreaker_top",
         build_dir=build_dir,
         test_dir=build_dir,
-        extra_env={"DESIGN": design, "PYTHONPATH": str(TB_DIR), "EXP_CYCLES": str(exp["cycles"]),
-                   "EXP_SIG": str(exp["signature"]), "CLKS_PER_BIT": str(cpb)},
+        extra_env={"DESIGN": design, "PYTHONPATH": str(TB_DIR), "CLKS_PER_BIT": str(cpb),
+                   "EXPECTED_FILE": str(suite["expected_file"]), "N_CASES": str(BOARD_SIM_CASES),
+                   "FAULT_CASE": str(BOARD_FAULT_CASE if fault else -1)},
     )
 
 

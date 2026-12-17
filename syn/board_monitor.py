@@ -3,18 +3,20 @@
 
     python3 syn/board_monitor.py                         # first /dev/cu.usbserial-*1 (FTDI channel B)
     python3 syn/board_monitor.py /dev/cu.usbserial-ib0001 --seconds 60
-    python3 syn/board_monitor.py --manifest syn/out/board/pipelined/fwd_loop_test-24.000MHz/manifest.json
+    python3 syn/board_monitor.py --manifest syn/out/board/pipelined/suite-24.000MHz/manifest.json
 
 Per report line it prints the board's counters plus numbers measured on the
 host since the first line (so they get more precise the longer it runs):
 
-  runs/s      how many program runs completed per second
-  clock       runs/s x (cycles + 21): the core clock the board actually ran
-              at (a run is 4 reset cycles + cycles + 1 ending edge + 16 gap
-              cycles in icebreaker_top.sv), a check on the PLL setting
-  runtime     cycles / clock: the program's time on the hardware
+  runs/s      how many runs completed per second
+  clock       runs/s x the mean clocks per run over the case table (from the
+              manifest: mean cycles + 81 for the data load, ending edge and
+              gap in icebreaker_top.sv): the core clock the board actually ran
+              at, a check on the PLL setting. Needs --manifest.
 
-With --manifest it also checks the board's expected values against the build.
+When a run fails, the board freezes the first failing case and its cycles and
+signature (measured / expected) in the report, which this prints. With
+--manifest it also names that case's program.
 Standard library only (termios), so it runs with the system Python.
 At the end (Ctrl-C or --seconds) it prints a one-line verdict.
 """
@@ -31,9 +33,8 @@ import termios
 import time
 from pathlib import Path
 
-LINE = re.compile(r"runs=([0-9A-F]{8}) fails=([0-9A-F]{8}) cyc=([0-9A-F]{8})/([0-9A-F]{8}) "
-                  r"sig=([0-9A-F]{8})/([0-9A-F]{8}) (PASS|FAIL|WAIT)")
-RUN_OVERHEAD = 21       # cycles per run besides the program: 4 reset + 1 ending edge + 16 gap
+LINE = re.compile(r"runs=([0-9A-F]{8}) fails=([0-9A-F]{8}) case=([0-9A-F]{4}) cyc=([0-9A-F]{4})/([0-9A-F]{4}) "
+                  r"sig=([0-9A-F]{8})/([0-9A-F]{8}) bad=([0-9A-F]{4}) (PASS|FAIL|WAIT)")
 
 
 def open_port(path: str, baud: int = 115200) -> int:
@@ -78,8 +79,12 @@ def main() -> int:
     man = json.loads(args.manifest.read_text()) if args.manifest else None
     port = args.port or default_port()
     fd = open_port(port)
-    print(f"reading {port}" + (f"; build: {man['design']} {man['program']} @ {man['clock_mhz']:.3f} MHz"
+    print(f"reading {port}" + (f"; build: {man['design']} suite ({man['n_cases']} cases) @ {man['clock_mhz']:.3f} MHz"
                                f" (static Fmax {man['static_fmax_mhz']:.1f})" if man else ""))
+
+    def program(case: int) -> str:
+        return f" ({man['programs'][case % len(man['programs'])]})" if man else ""
+
     start, prev, last, bad_lines = time.monotonic(), None, None, 0
     try:
         for t, text in lines(fd):
@@ -88,28 +93,31 @@ def main() -> int:
                 bad_lines += 1
                 print(f"  garbled line: {text!r}")
                 continue
-            runs, fails, cyc, ecyc, sig, esig = (int(g, 16) for g in m.groups()[:6])
-            status = m.group(7)
-            if man and (ecyc, f"{esig:08X}") != (man["expected_cycles"], man["expected_signature"]):
-                print("  WARNING: the board's expected values differ from the manifest: wrong bitstream?")
+            runs, fails, case, cyc, ecyc, sig, esig, bad = (int(g, 16) for g in m.groups()[:8])
+            status = m.group(9)
             if prev is None or runs < prev[1]:              # first line, new bitstream, or the button
                 prev, bad_lines = (t, runs), 0              # cleared the counters: start over
             rate = ""
             if t - prev[0] >= 2 and runs > prev[1]:        # lines buffered before we started arrive at once
                 rps = (runs - prev[1]) / (t - prev[0])
-                clk = rps * (cyc + RUN_OVERHEAD) / 1e6
-                rate = f"  {rps:9.0f} runs/s  clock {clk:7.3f} MHz  runtime {cyc / clk:8.2f} us"
-            print(f"runs {runs:10d}  fails {fails:8d}  cycles {cyc:5d}/{ecyc:<5d} "
-                  f"sig {'ok ' if sig == esig else 'BAD'} {status}{rate}")
-            last = (runs, fails, cyc, ecyc, status)
+                rate = f"  {rps:9.0f} runs/s"
+                if man:
+                    rate += f"  clock {rps * man['mean_run_clocks'] / 1e6:7.3f} MHz"
+            detail = ""
+            if bad != 0xFFFF:
+                detail = (f"  first failure: case {bad}{program(bad)} cycles {cyc}/{ecyc} "
+                          f"sig {sig:08X}/{esig:08X}")
+            print(f"runs {runs:10d}  fails {fails:8d}  {status}{rate}{detail}")
+            last = (runs, fails, status, bad, cyc, ecyc, sig, esig)
             if args.seconds and t - start >= args.seconds:
                 break
     except KeyboardInterrupt:
         pass
     if last:
-        runs, fails, cyc, ecyc, status = last
-        print(f"\nverdict: {status}: {runs} runs, {fails} failed, {bad_lines} garbled lines; "
-              f"cycles {cyc} (simulation {ecyc})")
+        runs, fails, status, bad, cyc, ecyc, sig, esig = last
+        first = (f"first failing case {bad}{program(bad)}: cycles {cyc} (simulation {ecyc}), "
+                 f"sig {sig:08X} (simulation {esig:08X})" if bad != 0xFFFF else "no failing case")
+        print(f"\nverdict: {status}: {runs} runs, {fails} failed, {bad_lines} garbled lines; {first}")
         return 0 if status == "PASS" and bad_lines == 0 else 1
     print("no report received")
     return 1
