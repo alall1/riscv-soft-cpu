@@ -92,10 +92,10 @@ def main() -> int:
             status = m.group(7)
             if man and (ecyc, f"{esig:08X}") != (man["expected_cycles"], man["expected_signature"]):
                 print("  WARNING: the board's expected values differ from the manifest: wrong bitstream?")
-            if prev is None or runs < prev[1]:              # first line, or the button cleared the counters
-                prev = (t, runs)
+            if prev is None or runs < prev[1]:              # first line, new bitstream, or the button
+                prev, bad_lines = (t, runs), 0              # cleared the counters: start over
             rate = ""
-            if t > prev[0] and runs > prev[1]:
+            if t - prev[0] >= 2 and runs > prev[1]:        # lines buffered before we started arrive at once
                 rps = (runs - prev[1]) / (t - prev[0])
                 clk = rps * (cyc + RUN_OVERHEAD) / 1e6
                 rate = f"  {rps:9.0f} runs/s  clock {clk:7.3f} MHz  runtime {cyc / clk:8.2f} us"
