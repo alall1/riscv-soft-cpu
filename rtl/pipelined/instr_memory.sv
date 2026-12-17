@@ -26,10 +26,16 @@ module instr_memory #(
     logic [31:0] mem_r [0:DEPTH-1];
     logic [31:0] rdata_r;
 
+    // Words past the end of the program read as NOP. In synthesis the fill is
+    // left out: Yosys lets these assignments override the $readmemh contents
+    // (the ROM came out all NOPs on the board), so syn/synth.py instead pads
+    // the program file to DEPTH words and defines SYNTHESIS.
     initial begin
+`ifndef SYNTHESIS
         for (int i = 0; i < DEPTH; i++) begin
             mem_r[i] = 32'h00000013;                // (NOP) addi x0, x0, 0
         end
+`endif
 
         $readmemh(PROGRAM_FILE, mem_r);
     end

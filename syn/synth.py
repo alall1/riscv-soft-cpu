@@ -87,6 +87,21 @@ def system_sources(design: str) -> list[Path]:
     return [pkg] + sorted(p for p in d.glob("*.sv") if p != pkg)
 
 
+NOP = 0x00000013
+
+
+def padded_program(program: Path, dest: Path, depth: int = 64) -> Path:
+    """Copy a program hex file to dest, padded with NOPs to `depth` words.
+    The ROM's NOP fill is simulation-only (see instr_memory.sv), so synthesis
+    must get a file that sets every word."""
+    words = [l.split("//")[0].strip() for l in Path(program).read_text().splitlines()]
+    words = [w for w in words if w]
+    if len(words) > depth:
+        raise ValueError(f"{program} has {len(words)} words, the ROM holds {depth}")
+    dest.write_text("".join(w + "\n" for w in words) + f"{NOP:08x}\n" * (depth - len(words)))
+    return dest.resolve()
+
+
 def out_dir(design: str, target: str, mode: str = "core") -> Path:
     return REPO / "syn" / "out" / design / (target + ("" if mode == "core" else f"-{mode}"))
 
@@ -109,12 +124,13 @@ def synthesize(design: str, target: str = "generic", harness: bool = False,
 
     verilog = out / f"{top}.v"
     with verilog.open("w") as f:
-        subprocess.run(["sv2v", *map(str, sources)], stdout=f, check=True)
+        subprocess.run(["sv2v", "-DSYNTHESIS", *map(str, sources)], stdout=f, check=True)
 
     script = "; ".join([
         # system: defer elaboration so the program file is set before $readmemh runs
         f"read_verilog -defer {verilog}" if system else f"read_verilog {verilog}",
-        *([f'chparam -set PROGRAM_FILE "{Path(program).resolve()}" cpu_top'] if system else []),
+        *([f'chparam -set PROGRAM_FILE "{padded_program(program, out / "program.mem")}" cpu_top']
+          if system else []),
         # variant parameters: on cpu_top in system mode (it passes them down), else on cpu_core
         *[f"chparam -set {k} {v} {'cpu_top' if system else 'cpu_core'}"
           for k, v in VARIANTS[design][1].items()],

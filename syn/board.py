@@ -4,7 +4,7 @@
     .venv/bin/python syn/board.py pipelined-fwd                       # 12 MHz, fwd_loop_test
     .venv/bin/python syn/board.py single-cycle --mhz 12 18 24 30      # one bitstream per clock
     .venv/bin/python syn/board.py --all --mhz 12 24 36 48 --program tests/hex/checksum_test.mem
-    openFPGALoader -b icebreaker syn/out/board/pipelined-fwd/fwd_loop_test-12.000MHz/icebreaker.bin
+    openFPGALoader -b ice40_generic syn/out/board/pipelined-fwd/fwd_loop_test-12.000MHz/icebreaker.bin
 
 Each bitstream runs one core on one program in a loop and checks every run
 against the reference model (cycle count and a signature of all stores); see
@@ -124,7 +124,7 @@ def defines(design: str) -> list[str]:
 
 def top_params(design: str, program: Path, pll: dict, exp: dict) -> dict:
     return {
-        "PROGRAM_FILE": f'"{Path(program).resolve()}"',
+        "PROGRAM_FILE": f'"{program}"',
         "CLK_HZ": round(pll["mhz"] * 1e6),
         "FORWARDING": synth.VARIANTS[design][1].get("FORWARDING", 0),
         "EXP_CYCLES": exp["cycles"],
@@ -144,7 +144,7 @@ def build(design: str, program: Path = DEFAULT_PROGRAM, mhz: float = OSC_MHZ, se
     with verilog.open("w") as f:
         subprocess.run(["sv2v", "-DSYNTHESIS", *(f"-D{d}" for d in defines(design)),
                         *map(str, sources(design))], stdout=f, check=True)
-    params = top_params(design, program, pll, exp)
+    params = top_params(design, synth.padded_program(program, out / "program.mem"), pll, exp)
     script = "; ".join([
         f"read_verilog -defer {verilog}",
         *(f"chparam -set {k} {v} icebreaker_top" for k, v in params.items()),

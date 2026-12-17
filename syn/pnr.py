@@ -102,7 +102,7 @@ def place_and_route(netlist: Path, pcf: Path, out: Path, freq_mhz: float = 100.0
 
 
 def pack(asc: Path, bin_path: Path | None = None) -> Path:
-    """icepack an .asc into a .bin bitstream (for openFPGALoader -b icebreaker)."""
+    """icepack an .asc into a .bin bitstream (for openFPGALoader -b ice40_generic)."""
     if shutil.which("icepack") is None:
         raise FileNotFoundError("icepack not found on PATH (brew install icestorm)")
     bin_path = bin_path or asc.with_suffix(".bin")

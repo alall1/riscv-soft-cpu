@@ -867,7 +867,7 @@ Estimated runtime = measured cycles / median `cpu_top` Fmax, in µs (cycles in b
 ```bash
 .venv/bin/python syn/board.py pipelined --mhz 12 24 36            # one bitstream per clock
 .venv/bin/python syn/board.py --all --mhz 12 16.5 20.25 24 27.75 31.5 36 42 48
-openFPGALoader -b icebreaker syn/out/board/pipelined/fwd_loop_test-24.000MHz/icebreaker.bin
+openFPGALoader -b ice40_generic syn/out/board/pipelined/fwd_loop_test-24.000MHz/icebreaker.bin
 python3 syn/board_monitor.py --manifest syn/out/board/pipelined/fwd_loop_test-24.000MHz/manifest.json
 ```
 
@@ -889,7 +889,7 @@ The default program is `fwd_loop_test` (`--program` picks another; it must write
 3. **The highest clock that passes.** Flash the sweep from low to high for each core and watch each for at least a few minutes (millions of runs): `python3 syn/board_monitor.py --seconds 300 --manifest …`. The highest clock with zero failures is that board's Fmax at room temperature. Expect it to be above nextpnr's static Fmax, which assumes worst-case silicon, voltage and temperature; how far above is what you are measuring. Failure looks like the red LED, `fails` counting up, `LED3`/`LED4` going out, or `LED5` (a hang). If the UART output itself turns to garbage, the checker logic is failing too and that build tells you nothing beyond "too fast".
 4. **Runtime.** Hardware runtime = cycles / highest passing clock. Compare the three cores with that, and against the static estimate in [Place and route](#place-and-route-icebreaker-ice40up5k-sg48). The ranking can change only if one core has more margin over its static Fmax than another.
 
-Caveats: the measured Fmax is for one board at one temperature, with no guard band; do not quote it as a spec. `openFPGALoader -b icebreaker` writes the SPI flash, so the last build flashed starts again at power-up.
+Caveats: the measured Fmax is for one board at one temperature, with no guard band; do not quote it as a spec. `openFPGALoader -b ice40_generic` writes the SPI flash, so the last build flashed starts again at power-up. Use `-b ice40_generic`: on this board and openFPGALoader version `-b icebreaker` did not program it.
 
 ---
 

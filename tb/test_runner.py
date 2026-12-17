@@ -230,3 +230,34 @@ def test_board_top(design: str, program: str) -> None:
         extra_env={"DESIGN": design, "PYTHONPATH": str(TB_DIR), "EXP_CYCLES": str(exp["cycles"]),
                    "EXP_SIG": str(exp["signature"]), "CLKS_PER_BIT": str(cpb)},
     )
+
+
+@pytest.mark.skipif(not (shutil.which("sv2v") and shutil.which("yosys")), reason="needs sv2v and yosys")
+@pytest.mark.parametrize("folder", ("single-cycle", "pipelined"))
+def test_synth_rom_holds_program(folder: str, tmp_path: Path) -> None:
+    """Synthesis must put the program in the instruction ROM, with NOPs after
+    it. Yosys once let the simulation-only NOP fill override $readmemh, so the
+    board ran a ROM of NOPs; this reads the ROM's init value back as Yosys
+    sees it, through the same sv2v defines and program padding as syn/."""
+    sys.path.insert(0, str(REPO / "syn"))
+    sys.path.insert(0, str(TB_DIR))
+    import json
+
+    import synth
+    from models import load_hex
+
+    program = HEX / "fwd_loop_test.mem"
+    words = load_hex(program)
+    padded = synth.padded_program(program, tmp_path / "program.mem")
+    verilog = tmp_path / "instr_memory.v"
+    with verilog.open("w") as f:
+        subprocess.run(["sv2v", "-DSYNTHESIS", str(RTL / folder / "instr_memory.sv")], stdout=f, check=True)
+    netlist = tmp_path / "rom.json"
+    subprocess.run(["yosys", "-q", "-p", f'read_verilog -defer {verilog}; '
+                    f'chparam -set PROGRAM_FILE "{padded}" instr_memory; hierarchy -top instr_memory; '
+                    f'proc; opt_clean; memory_collect; write_json {netlist}'], check=True)
+    cells = json.loads(netlist.read_text())["modules"]["instr_memory"]["cells"]
+    mem = next(c for c in cells.values() if c["type"].startswith("$mem"))
+    init = int(mem["parameters"]["INIT"], 2)
+    rom = [(init >> (32 * i)) & 0xFFFF_FFFF for i in range(int(mem["parameters"]["SIZE"], 2))]
+    assert rom == words + [synth.NOP] * (len(rom) - len(words))
