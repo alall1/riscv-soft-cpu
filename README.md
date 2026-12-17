@@ -889,7 +889,20 @@ The default program is `fwd_loop_test` (`--program` picks another; it must write
 3. **The highest clock that passes.** Flash the sweep from low to high for each core and watch each for at least a few minutes (millions of runs): `python3 syn/board_monitor.py --seconds 300 --manifest …`. The highest clock with zero failures is that board's Fmax at room temperature. Expect it to be above nextpnr's static Fmax, which assumes worst-case silicon, voltage and temperature; how far above is what you are measuring. Failure looks like the red LED, `fails` counting up, `LED3`/`LED4` going out, or `LED5` (a hang). If the UART output itself turns to garbage, the checker logic is failing too and that build tells you nothing beyond "too fast".
 4. **Runtime.** Hardware runtime = cycles / highest passing clock. Compare the three cores with that, and against the static estimate in [Place and route](#place-and-route-icebreaker-ice40up5k-sg48). The ranking can change only if one core has more margin over its static Fmax than another.
 
-Caveats: the measured Fmax is for one board at one temperature, with no guard band; do not quote it as a spec. `openFPGALoader -b ice40_generic` writes the SPI flash, so the last build flashed starts again at power-up. Use `-b ice40_generic`: on this board and openFPGALoader version `-b icebreaker` did not program it.
+**Measured on one iCEBreaker v1.1b** (room temperature, `fwd_loop_test`, `python3 syn/board_sweep.py`; PLL steps of 0.75 MHz near the edge, 2 minutes per clock, then 10 minutes at the highest passing clock). Every passing run matched the simulation's cycle count and store signature exactly.
+
+| Core | Highest pass | First fail | Soak at highest pass | Hardware runtime | Static Fmax (runtime) | Hardware / static |
+|---|---:|---:|---|---:|---:|---:|
+| Single-cycle | 19.50 MHz | 20.25 MHz (1 run) | 0 fails in 15.3M runs | **38.3 µs** | 13.7 MHz (54.3 µs) | 1.42x |
+| Pipelined | 27.75 MHz | 28.50 MHz (every run) | 0 fails in 13.4M runs | 44.2 µs | 19.2 MHz (63.9 µs) | 1.45x |
+| Pipelined + fwd | 27.75 MHz | 28.50 MHz (every run) | 0 fails in 15.1M runs | 39.0 µs | 17.1 MHz (63.1 µs) | 1.62x |
+
+* On hardware the single-cycle and forwarding cores are tied: 38.3 vs 39.0 µs is a 1.8% gap, smaller than the clock step at the edge (3-4%) and than the spread between placements (each bitstream is placed separately, and nextpnr's own estimate moves about ±3% between seeds). The static estimate put single-cycle 14% ahead. The stalling pipelined core is last either way, 15% behind.
+* Forwarding has more margin over its static estimate than the others (1.62x vs 1.42-1.45x). That is a property of these placements and of this program's data, not a law: the static number is the worst case over all data, and the forwarding path the static analysis flags may simply not be exercised by `fwd_loop_test`.
+* **This test checks one data pattern.** Memory and registers are not cleared between runs, so after the first run every run repeats the same inputs. Single-cycle at 20.25 MHz failed only its first run after power-up (the only run that starts from power-up register and memory values), then passed 2.4M runs; it is counted as a failure. A pass here means "this program at this clock", not "the core at this clock". Varying the data per run (for example seeding the program from a run counter) would make it a much stronger test.
+* At 28.5 MHz the pipelined builds fail every run with the right cycle count but the wrong store signature: control flow survives, a data path (store data or ALU result) does not.
+
+, with no guard band; do not quote it as a spec. `openFPGALoader -b ice40_generic` writes the SPI flash, so the last build flashed starts again at power-up. Use `-b ice40_generic`: on this board and openFPGALoader version `-b icebreaker` did not program it.
 
 ---
 
