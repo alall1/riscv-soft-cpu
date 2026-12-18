@@ -1,5 +1,10 @@
 // 5-stage pipelined RV32I core (IF, ID, EX, MEM, WB).
-// Branches/jumps resolve in EX; the register file bypasses WB -> ID
+// Branches/jumps resolve in EX, but the redirect is registered in EX/MEM and
+// acts from MEM: the PC loads the target, and the three younger instructions
+// (in IF/ID, ID/EX and EX) are flushed, so a taken branch or jump costs 3
+// cycles. Acting a cycle late keeps the ALU/branch compare out of the PC,
+// flush and stall logic, which was the critical path when the redirect acted
+// from EX (2-cycle penalty). The register file bypasses WB -> ID
 // ("half-cycle WB"). RAW hazards depend on FORWARDING:
 //
 //   * FORWARDING = 0: the instruction in ID stalls until its producers have
@@ -140,6 +145,9 @@ module cpu_core
     logic        mem_jump_write_w;
     mem_op_t     mem_mem_op_w;
 
+    logic        mem_redirect_taken_w;  // redirect registered out of EX; also kills EX
+    logic [31:0] mem_redirect_target_w;
+
     logic [31:0] mem_read_data_w;
 
     // ------------------------------------------------------------------
@@ -164,8 +172,8 @@ module cpu_core
         .clk_i             (clk_i),
         .rst_i             (rst_i),
         .pc_stall_i        (pc_stall_w),
-        .redirect_target_i (ex_redirect_target_w),
-        .redirect_taken_i  (ex_redirect_taken_w),
+        .redirect_target_i (mem_redirect_target_w),
+        .redirect_taken_i  (mem_redirect_taken_w),
         .imem_addr_o       (imem_addr_o),
         .imem_en_o         (imem_en_o),
         .pc_o              (if_pc_w),
@@ -330,13 +338,14 @@ module cpu_core
         .redirect_taken_o  (ex_redirect_taken_w)
     );
 
-    // data memory request: issued here so the data is back in MEM
+    // data memory request: issued here so the data is back in MEM. An
+    // instruction killed by a redirect in MEM issues nothing.
     dmem_request u_dmem_request (
         .clk_i        (clk_i),
         .addr_i       (ex_alu_result_w),
         .store_data_i (ex_rs2_fwd_w),
-        .mem_read_i   (ex_mem_read_w),
-        .mem_write_i  (ex_mem_write_w),
+        .mem_read_i   (ex_mem_read_w  && !mem_redirect_taken_w),
+        .mem_write_i  (ex_mem_write_w && !mem_redirect_taken_w),
         .mem_op_i     (ex_mem_op_w),
         .dmem_addr_o  (dmem_addr_o),
         .dmem_en_o    (dmem_en_o),
@@ -347,6 +356,7 @@ module cpu_core
     ex_mem_reg u_ex_mem_reg (
         .clk_i            (clk_i),
         .rst_i            (rst_i),
+        .flush_i          (mem_redirect_taken_w),
 
         .ex_alu_result_i  (ex_alu_result_w),
         .ex_pc_plus_4_i   (ex_pc_plus_4_w),
@@ -357,6 +367,11 @@ module cpu_core
         .mem_pc_plus_4_o  (mem_pc_plus_4_w),
         .mem_rd_addr_o    (mem_rd_addr_w),
         .mem_is_ebreak_o  (mem_is_ebreak_w),
+
+        .ex_redirect_taken_i   (ex_redirect_taken_w),
+        .ex_redirect_target_i  (ex_redirect_target_w),
+        .mem_redirect_taken_o  (mem_redirect_taken_w),
+        .mem_redirect_target_o (mem_redirect_target_w),
 
         .ex_reg_write_i   (ex_reg_write_w),
         .ex_mem_to_reg_i  (ex_mem_to_reg_w),
@@ -424,7 +439,7 @@ module cpu_core
     hazard_unit #(
         .FORWARDING (FORWARDING)
     ) u_hazard_unit (
-        .redirect_taken_i (ex_redirect_taken_w),
+        .redirect_taken_i (mem_redirect_taken_w),
 
         .id_rs1_addr_i    (id_rs1_addr_w),
         .id_rs2_addr_i    (id_rs2_addr_w),

@@ -246,7 +246,9 @@ class RV32ISim:
 # Cycles from the end of reset until debug_halt_o, as utils.run_program counts them.
 #
 # Pipelined: instruction j enters EX at cycle e_j. In order, one per cycle:
-#   e_j >= e_{j-1} + 1, and + 2 more after a redirect (IF/ID and ID/EX flushed).
+#   e_j >= e_{j-1} + 1, and + REDIRECT_PENALTY more after a redirect (the
+#   redirect is registered out of EX and acts from MEM, flushing IF/ID, ID/EX
+#   and EX).
 # A read of register r produced by the latest older writer k adds, per variant:
 #   pipelined          e_j >= e_k + 3   ID may read r once k is in WB (register
 #                                       file write-through), so 2 bubbles at
@@ -260,6 +262,7 @@ class RV32ISim:
 # Single-cycle: one cycle per instruction, two per load, plus one after reset
 # (the instruction RAM was fetching during reset); halts when ebreak is fetched.
 PIPE_OFFSET = 4     # first EX at cycle 2 after reset, ebreak in WB 2 cycles after its EX
+REDIRECT_PENALTY = 3
 
 
 def expected_cycles(trace: list[Retired], variant: str) -> int:
@@ -270,7 +273,7 @@ def expected_cycles(trace: list[Retired], variant: str) -> int:
     ex = []
     last_writer: dict[int, int] = {}
     for j, r in enumerate(trace):
-        e = 0 if j == 0 else ex[j - 1] + 1 + (2 if trace[j - 1].redirect else 0)
+        e = 0 if j == 0 else ex[j - 1] + 1 + (REDIRECT_PENALTY if trace[j - 1].redirect else 0)
         for src in r.srcs:
             k = last_writer.get(src)
             if k is None:

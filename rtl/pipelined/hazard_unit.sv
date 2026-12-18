@@ -15,7 +15,7 @@
 module hazard_unit #(
     parameter bit FORWARDING = 1'b0
 ) (
-    input  logic       redirect_taken_i,    // branch/jump taken in EX
+    input  logic       redirect_taken_i,    // branch/jump taken, registered out of EX (acts from MEM)
 
     // instruction in ID
     input  logic [4:0] id_rs1_addr_i,

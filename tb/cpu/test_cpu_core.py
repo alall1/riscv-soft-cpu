@@ -42,6 +42,8 @@ KNOWN_ANSWERS = {
                         80: 0x8000_0F80, 84: 2, 88: 0},
     "fwd_branch_test": {128: 15, 132: 0xFFFF_FFFC, 136: 0},
     "fwd_loop_test":   {0: sum(i * i for i in range(16)), 4: 0x0000_F51D},
+    "redirect_shadow_test": {128: 0, 132: 0, 136: 0, 140: 7, 144: 0, 148: 0, 152: 0,
+                             156: 63, 160: 10, 164: 0},
 }
 
 RANDOM_SEEDS = range(40)

@@ -10,8 +10,8 @@ module if_stage (
 
     input  logic        pc_stall_i,         // from hazard unit
 
-    input  logic [31:0] redirect_target_i,  // from EX
-    input  logic        redirect_taken_i,   // from EX
+    input  logic [31:0] redirect_target_i,  // from EX/MEM (registered EX decision)
+    input  logic        redirect_taken_i,   // from EX/MEM
 
     // instruction memory (outside the core)
     output logic [31:0] imem_addr_o,
