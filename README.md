@@ -177,7 +177,7 @@ Responsibilities:
 * Evaluate branch conditions.
 * Generate redirect signals for taken branches and jumps.
 
-For branch instructions, the EX stage determines whether the branch is taken. If it is taken, the pipeline redirects the PC and flushes younger incorrect instructions.
+For branch instructions, the EX stage determines whether the branch is taken. The decision and target are registered in EX/MEM, and the redirect acts one cycle later, from MEM (see [Control Hazards](#control-hazards)).
 
 For jump instructions:
 
@@ -250,26 +250,29 @@ This structure allows each instruction to carry the information it needs as it m
 
 Branches and jumps create control hazards because the CPU may fetch the next sequential instruction before knowing whether the PC should redirect.
 
-In this design, branches and jumps are resolved in the EX stage.
+In this design, branches and jumps are resolved in the EX stage, but the redirect is registered: EX/MEM stores the taken bit and the target, and the redirect acts on the next cycle, when the branch is in MEM.
 
-When a redirect is taken:
+When a redirect leaves EX/MEM:
 
-* The PC is updated to the redirect target.
-* The instruction currently in IF/ID is flushed.
-* The instruction currently in ID/EX is flushed.
+* The PC is loaded with the registered target.
+* The instruction in IF/ID is flushed.
+* The instruction in ID/EX is flushed.
+* The instruction in EX is killed: its data memory request is suppressed and its EX/MEM control bits (register write, `ebreak`, its own redirect) are cleared.
 
-This removes incorrectly fetched instructions from the pipeline.
+So a taken branch or jump costs 3 cycles. Until December 2026 the redirect acted straight from EX (2-cycle penalty), which put operand select, the ALU/branch compare, the PC mux, both flushes and the stall/instruction-RAM enable in one cycle; that was the critical path of both pipelined builds. Registering it costs one cycle per taken branch and buys 8-12% static Fmax and 16% on the board (see [Place and route](#place-and-route-icebreaker-ice40up5k-sg48)).
 
 Simplified behavior:
 
 ```systemverilog
-if (redirect_taken_i) begin
+// in EX/MEM: flush_i = mem_redirect_taken (kills EX)
+if (mem_redirect_taken) begin
+    pc_next       = mem_redirect_target;
     if_id_flush_o = 1'b1;
     id_ex_flush_o = 1'b1;
 end
 ```
 
-This is equivalent to a simple predict-not-taken pipeline: the CPU continues fetching sequentially unless EX later determines that a branch or jump should redirect.
+This is a simple predict-not-taken pipeline: the CPU keeps fetching sequentially until a redirect from MEM says otherwise. `tests/asm/redirect_shadow_test.s` puts stores, a load-use pair, a taken branch, a `jal` with a link and an `ebreak` in the three shadow slots; none of them may take effect.
 
 ---
 
@@ -444,9 +447,10 @@ This reduces unnecessary stalls and improves pipeline performance while keeping 
 * **Paths.** Each EX operand has a 3-to-1 mux: the value read in ID, the ALU result of the instruction in MEM (EX/MEM), or the writeback value of the instruction in WB (MEM/WB). The newest producer wins (MEM before WB). x0 is never forwarded. WB-to-ID stays in the register file's write-through bypass.
 * **Everything that reads a register in EX is covered**, because all of them sit behind those two muxes: ALU operands, branch compares, the `jalr` base, load/store addresses and store data.
 * **Load-use: one bubble.** Loads issue from EX and the data is in the RAM's output register during MEM. An instruction directly behind a load (in ID while the load is in EX) stalls one cycle and then gets the data from WB. An instruction two behind a load needs no stall.
-* **Not forwarded from MEM:** load data (see above), and `jal`/`jalr` links. A jump redirects in EX and flushes the two slots behind it, so the next real instruction reaches EX after the jump has written back. MEM therefore forwards only the ALU result, which keeps `load_extend` and the PC+4 mux out of the forwarding path.
+* **Not forwarded from MEM:** load data (see above), and `jal`/`jalr` links. A jump redirects from MEM and removes the three slots behind it, so the next real instruction reaches EX after the jump has written back. MEM therefore forwards only the ALU result, which keeps `load_extend` and the PC+4 mux out of the forwarding path.
 * **The decision is made in ID and registered.** `forwarding_unit` compares the ID instruction's source registers with the destinations of the instructions now in EX and MEM (which will be in MEM and WB when it gets to EX) and stores the two 2-bit selects in ID/EX. EX then only has the muxes, not the 5-bit compares in front of the ALU. A first version that compared in EX was 2 LUT levels deeper on Xilinx (11 vs 9) and about 170 LUTs larger.
 * **Hazard unit.** With `FORWARDING = 1`, `hazard_unit` stalls only when the instruction in EX is a load whose destination the ID instruction reads. Redirect flushes keep priority.
+* **Killed instructions are never forwarded.** Only wrong-path instructions can have a killed instruction as their producer, and they are flushed themselves.
 
 Why a parameter and not a third folder: the two pipelined builds differ in the hazard unit, the forwarding unit, two operand muxes and four flip-flops; the other 24 files are the same. A copy would mean making every future fix twice (the problem `single-cycle/` and `pipelined/` already have), and the parameter guarantees that the measured difference is forwarding and nothing else. In the stalling build the select registers are constant and synthesis removes them: its flip-flop count is unchanged at 469.
 
@@ -456,22 +460,29 @@ Measured in simulation, from reset to `ebreak` in WB (`.venv/bin/python tb/compa
 
 | program | instr | single-cycle | pipelined | pipelined-fwd | fwd saves | fwd CPI | fwd-mem (model) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `branch_test` | 9 | 10 | 25 | 25 | 0 (0%) | 2.78 | 25 |
-| `checksum_test` | 98 | 106 | 194 | 151 | 43 (22%) | 1.54 | 144 |
-| `ctrlhazard_test` | 53 | 54 | 67 | 67 | 0 (0%) | 1.26 | 67 |
+| `board_bytes` | 221 | 270 | 342 | 246 | 96 (28%) | 1.11 | 246 |
+| `board_filter` | 208 | 226 | 509 | 429 | 80 (16%) | 2.06 | 413 |
+| `board_mac` | 265 | 298 | 599 | 439 | 160 (27%) | 1.66 | 407 |
+| `board_sort` | 122 | 153 | 304 | 228 | 76 (25%) | 1.87 | 213 |
+| `branch_test` | 9 | 10 | 31 | 31 | 0 (0%) | 3.44 | 31 |
+| `checksum_test` | 98 | 106 | 215 | 172 | 43 (20%) | 1.76 | 165 |
+| `ctrlhazard_test` | 53 | 54 | 72 | 72 | 0 (0%) | 1.36 | 72 |
 | `fwd_alu_test` | 45 | 46 | 94 | 49 | 45 (48%) | 1.09 | 49 |
-| `fwd_branch_test` | 46 | 47 | 108 | 74 | 34 (31%) | 1.61 | 74 |
-| `fwd_load_test` | 48 | 67 | 99 | 70 | 29 (29%) | 1.46 | 56 |
-| `fwd_loop_test` | 729 | 746 | 1227 | 1081 | 146 (12%) | 1.48 | 1065 |
+| `fwd_branch_test` | 46 | 47 | 120 | 86 | 34 (28%) | 1.87 | 86 |
+| `fwd_load_test` | 48 | 67 | 101 | 72 | 29 (29%) | 1.50 | 58 |
+| `fwd_loop_test` | 729 | 746 | 1393 | 1247 | 146 (10%) | 1.71 | 1231 |
 | `itype_test` | 13 | 14 | 35 | 17 | 18 (51%) | 1.31 | 17 |
-| `jump_test` | 8 | 9 | 18 | 18 | 0 (0%) | 2.25 | 18 |
+| `jump_test` | 8 | 9 | 21 | 21 | 0 (0%) | 2.62 | 21 |
 | `loadstore_test` | 21 | 29 | 39 | 26 | 13 (33%) | 1.24 | 25 |
 | `nohazard_test` | 17 | 18 | 21 | 21 | 0 (0%) | 1.24 | 21 |
-| `rawhazard_test` | 7 | 8 | 19 | 13 | 6 (32%) | 1.86 | 13 |
+| `rawhazard_test` | 7 | 8 | 20 | 14 | 6 (30%) | 2.00 | 14 |
+| `redirect_shadow_test` | 26 | 27 | 61 | 54 | 7 (11%) | 2.08 | 54 |
 | `rtype_test` | 14 | 15 | 34 | 18 | 16 (47%) | 1.29 | 18 |
 | `utype_test` | 4 | 5 | 9 | 8 | 1 (11%) | 2.00 | 8 |
 
-* Forwarding removes 12-51% of the cycles of every program with data dependencies and none from `branch_test`, `jump_test`, `ctrlhazard_test` and `nohazard_test`, which have none. Once forwarding is in, the 2-cycle taken-branch/jump penalty is the largest remaining cost (`branch_test` CPI 2.78, `jump_test` 2.25).
+These are with the 3-cycle redirect. With the old 2-cycle redirect `fwd_loop_test` took 1227 / 1081 cycles (pipelined / fwd), `checksum_test` 194 / 151, `branch_test` 25 / 25: the extra cycle costs 10-16% on loop-heavy code.
+
+* Forwarding removes 12-51% of the cycles of every program with data dependencies and none from `branch_test`, `jump_test`, `ctrlhazard_test` and `nohazard_test`, which have none. Once forwarding is in, the 3-cycle taken-branch/jump penalty is the largest remaining cost (`branch_test` CPI 3.44, `jump_test` 2.62).
 * The single-cycle core needs the fewest cycles on every program (CPI 1, 2 for loads). A pipelined core is only faster if its clock is faster by more than its CPI; that needs place and route, which this repo does not have yet (see [Timing](#timing)).
 
 ---
@@ -835,29 +846,32 @@ Results (nextpnr-ice40 0.11.1, Yosys 0.68, seeds 1-5, Fmax in MHz as median (min
 
 | Variant | Fmax, cpu_top | Fmax, harness | Logic cells | BRAM | Worst path (seed 1) |
 |---|---:|---:|---:|---:|---|
-| Single-cycle | 13.7 (13.6-14.1) | 13.8 (13.4-14.1) | 4079 / 5280 (77%) | 4 / 30 | fetch → decode → register file → ALU → register file write, 17 LC levels |
-| Pipelined | 19.2 (18.9-19.6) | 19.6 (19.4-20.4) | 1604 / 5280 (30%) | 8 / 30 | EX operand select → ALU/branch → redirect into IF/ID PC, 43 LC levels with the carry chain |
-| Pipelined + fwd | 17.1 (16.6-17.5) | 17.3 (17.0-17.6) | 1758 / 5280 (33%) | 8 / 30 | MEM/WB → forwarding mux → ALU/branch → redirect into IF/ID, 16 LC levels |
+| Single-cycle | 13.3 (12.9-13.5) | 13.8 (13.4-14.1) | 4042 / 5280 (77%) | 4 / 30 | fetch → decode → register file → ALU → register file write, 18 LC levels |
+| Pipelined | 20.8 (19.9-21.5) | 21.0 (19.9-21.5) | 1601 / 5280 (30%) | 8 / 30 | register file RAM → EX operand select → ALU → data RAM address/write enable, 12 LC levels (harness: → registered redirect target) |
+| Pipelined + fwd | 19.1 (18.2-19.8) | 18.4 (18.2-19.3) | 1746 / 5280 (33%) | 8 / 30 | MEM/WB → WB mux → forwarding mux → ALU → data RAM, 14 LC levels (harness: → registered redirect target) |
 
-All three fit with room to spare. The seed spread is about ±3%, far smaller than the differences between variants. Routing is 60-75% of every worst path.
+Pipelined rows are with the registered redirect (3-cycle branch penalty). With the redirect acting from EX they were 19.2 (18.9-19.6) and 17.1 (16.6-17.5) MHz, and the worst path was operand select → ALU/branch → redirect into the PC and IF/ID. Single-cycle RTL did not change; its `cpu_top` number moved from 13.7 to 13.3 because the ROM it is built with (and so the netlist) changed with the test programs. All three fit with room to spare. The seed spread is about ±4%. Routing is 60-75% of every worst path.
 
 Estimated runtime = measured cycles / median `cpu_top` Fmax, in µs (cycles in brackets):
 
 | Program | Single-cycle | Pipelined | Pipelined + fwd |
 |---|---:|---:|---:|
-| `fwd_loop_test` | **54.3** (746) | 63.9 (1227) | 63.1 (1081) |
-| `checksum_test` | **7.7** (106) | 10.1 (194) | 8.8 (151) |
-| `fwd_load_test` | 4.9 (67) | 5.2 (99) | **4.1** (70) |
-| `fwd_branch_test` | **3.4** (47) | 5.6 (108) | 4.3 (74) |
-| `loadstore_test` | 2.1 (29) | 2.0 (39) | **1.5** (26) |
-| `ctrlhazard_test` | 3.9 (54) | **3.5** (67) | 3.9 (67) |
+| `fwd_loop_test` | **56.1** (746) | 67.1 (1393) | 65.2 (1247) |
+| `checksum_test` | **8.0** (106) | 10.4 (215) | 9.0 (172) |
+| `board_mac` | **22.4** (298) | 28.9 (599) | 23.0 (439) |
+| `board_bytes` | 20.3 (270) | 16.5 (342) | **12.9** (246) |
+| `fwd_load_test` | 5.0 (67) | 4.9 (101) | **3.8** (72) |
+| `fwd_branch_test` | **3.5** (47) | 5.8 (120) | 4.5 (86) |
+| `loadstore_test` | 2.2 (29) | 1.9 (39) | **1.4** (26) |
+| `ctrlhazard_test` | 4.1 (54) | **3.5** (72) | 3.8 (72) |
 
 `python3 syn/pnr.py --all --seeds 5 --runtime` prints every program. What the numbers say:
 
-* **The single-cycle core is the fastest on both real kernels** (`fwd_loop_test`, `checksum_test`). Pipelining buys only 1.40x in clock (19.2 vs 13.7 MHz) while costing 1.64x in cycles on `fwd_loop_test`; forwarding wins back cycles (1.45x) but loses 11% of the clock, so the two pipelined builds end up within 1% of each other on the loop.
-* **The pipeline does not cut the critical path where it should.** A 5-stage pipeline should clock at 2-3x a single-cycle core; this one gets 1.4x because a whole EX stage plus the PC update sits in one cycle: operand select (and, with forwarding, the forwarding mux fed from the WB result mux), the 32-bit ALU and branch compare, and then the redirect that steers the PC and IF/ID registers. Registering the redirect (one more cycle of branch penalty) or computing the branch target and compare apart from the ALU would take that path apart; it is the change that decides whether the pipelined core is worth having.
-* **Forwarding costs more clock than it saves on loops.** Its operand mux sits on the critical path; it pays off only on code with back-to-back dependencies and few taken branches (`fwd_alu_test`, `loadstore_test`).
-* The harness and `cpu_top` give nearly the same Fmax, so the memory timing is not what limits any of the cores.
+* **On static timing, registering the redirect is a net loss on loops.** The clock gained 8% (pipelined) and 12% (fwd); the cycles on `fwd_loop_test` went up 14% and 15%. Before the change the two pipelined builds took 63.9 and 63.1 µs on it, now 67.1 and 65.2. It pays on straight-line code only. On the board the clock gained 16% (see below), which roughly breaks even on loops and wins on the mixed suite.
+* **The single-cycle core is still the fastest on the loop kernels** (`fwd_loop_test`, `checksum_test`, `board_mac`) by static timing.
+* **What limits the pipeline now is an ordinary EX stage, and it is still slow.** With the PC loop gone, the worst path is the register file RAM's clock-to-out, operand select (plus the forwarding mux), the 32-bit ALU, and then either the data RAM's address/byte enables (loads and stores issue from EX) or the registered `jalr` target. That is about 48 ns, 60-70% of it routing. Taking it apart needs either an EX that does less (a separate branch comparator and target adder, so the ALU only feeds EX/MEM) or registering the data RAM address (one more cycle of load latency).
+* **Forwarding still costs clock.** Its mux, fed from the WB result mux, is on the worst path; it pays off only on code with back-to-back dependencies.
+* The harness and `cpu_top` give nearly the same Fmax, so the memory timing is not what limits any of the cores: in the harness the same EX path ends at the registered redirect target instead of the RAM.
 * The single-cycle core is 2.5x the logic cells of the pipelined one: iCE40 has no LUT RAM, so its combinationally read register file is 992 flip-flops and two 32-to-1 muxes.
 
 ### Running on the iCEBreaker
@@ -908,6 +922,19 @@ Each build directory has `icebreaker.bin`, the ROM images (`programs.mem`, `expe
 | Pipelined | 27.75 MHz (0 fails / 34.3M runs) | 27.0 in one placement (24% of runs); another 27.0 placement and two 27.75 placements passed | 27.75 MHz | 14.6 µs (406 cycles) | 44.2 µs | 18.4-19.8 MHz |
 | Pipelined + fwd | 24.00 MHz (0 fails / 34.5M runs) | 24.0 in one placement (2.7%; another placement passed), 27.75 (6-13%, two placements) | 27.75 MHz | **14.1 µs** (338 cycles) | 45.0 µs | 15.6-17.2 MHz |
 
+**Pipelined cores with the registered redirect** (3-cycle branch penalty; December 2026, same board, same test). Three placer seeds per clock (`syn/board.py --seed N`, `syn/board_sweep.py --seed N`): seed 1 swept from 26.25 / 23.25 MHz in 0.75 MHz steps, 2 minutes per clock, 10-minute soak at its highest pass; seeds 2 and 3 swept 2 minutes per clock around the edge.
+
+| Core | Highest pass (soak, seed 1) | Per placement seed: highest pass / first fail (failed runs) | Mean case runtime | `fwd_loop_test` runtime | Static Fmax (board builds) |
+|---|---:|---|---:|---:|---:|
+| Pipelined | **32.25 MHz** (0 fails / 36.7M runs) | s1 32.25 / 33.0 (0.6%); s2 28.5 / 29.25 (0.8%), also 30.75 (10%); s3 32.25 / 33.0 (47%) | **13.9 µs** (448 cycles) | 43.2 µs (1393) | 19.0-21.3 MHz |
+| Pipelined + fwd | **27.75 MHz** (0 fails / 36.2M runs) | s1 27.75 / 28.5 (2.2%); s2 27.0 / 27.75 (12.5%); s3 26.25 / 27.0 (0.3%) | 13.7 µs (380 cycles) | 44.9 µs (1247) | 16.8-18.0 MHz |
+| Single-cycle (unchanged) | 18.00 MHz | (see the table above) | 14.8 µs (266 cycles) | **41.4 µs** (746) | 12.5-13.7 MHz |
+
+* **The clock went up 16% on both pipelined builds** (27.75 → 32.25 and 24.0 → 27.75 MHz, best placement each time, as before). The extra branch cycle took most of it back: mean case runtime improved 5% (pipelined, 14.6 → 13.9 µs) and 3% (fwd, 14.1 → 13.7 µs), and `fwd_loop_test` is unchanged within 2% (44.2 → 43.2, 45.0 → 44.9 µs). The single-cycle core is still the fastest on `fwd_loop_test`. On the mixed suite the three cores are within 8% of each other, which is about the placement spread: the pipelined cores now edge ahead, but not by enough to call.
+* **Placement spread is as large as the gain.** One of three pipelined placements topped out at 28.5 MHz, 3.75 MHz below the other two; the forwarding core's three placements top out 1.5 MHz apart. Static Fmax does not predict which placement is good (the 28.5 MHz-limited seed-2 builds have static Fmax in the same 19-21 MHz range as the others). The headline numbers are the best of three placements; the median placement gives 32.25 and 27.0 MHz.
+* **The forwarding core's edge failures changed character.** Before, they were runs a cycle short with the right stores (most likely stall/forwarding control). Now the first failures at the edge have the right cycle count and a wrong store signature (twice in `progen_1003` with the same bit wrong, once both wrong in `board_sort`), which points at the EX datapath, the path static timing names. That fits the old failures having been the redirect → stall/flush path this change removed (the stall and flush were computed from the EX redirect), but it is not proven: no failing run was captured in detail.
+* Hardware over static, per passing build: 1.58x pipelined (32.25 vs 20.4), 1.59x fwd (27.75 vs 17.5), up from 1.45x and 1.54x. Room-temperature, one board, no guard band, as above.
+
 Same placement, only the ROMs swapped (`syn/board_paired.py`, 2 minutes each):
 
 | Build | Old test (`fwd_loop_test` only) | New test |
@@ -931,11 +958,11 @@ Same placement, only the ROMs swapped (`syn/board_paired.py`, 2 minutes each):
 
 ## Design Decisions
 
-### Branches Resolved in EX
+### Branches Resolved in EX, Redirected from MEM
 
-Branches are resolved in the EX stage because the ALU is already available there for comparisons and target calculations.
+Branches are resolved in the EX stage because the ALU is already available there for comparisons and target calculations. The redirect is registered and acts from MEM, which keeps the ALU out of the PC/flush/stall logic at the price of a 3-cycle taken-branch penalty (2 when it acted from EX).
 
-This keeps the ID stage simpler, but it means taken branches require flushing younger instructions.
+This keeps the ID stage simpler, but it means taken branches flush or kill three younger instructions. Resolving branches in ID instead would need the forwarding network in ID and a comparator in front of the PC again, which is the path this change removed.
 
 ---
 
@@ -996,9 +1023,9 @@ This project demonstrates experience with:
 
 Potential future extensions include:
 
-* Shorten the pipelined core's EX → PC redirect path (see [Place and route](#place-and-route-icebreaker-ice40up5k-sg48)): it limits the pipelined builds to 17-19 MHz, which is why they lose to the single-cycle core on runtime
+* Shorten the EX stage (now the worst path, see [Place and route](#place-and-route-icebreaker-ice40up5k-sg48)): a separate branch comparator and target adder, or a registered data RAM address
+* Branch prediction (even static backward-taken): the 3-cycle redirect penalty is the largest cost left with forwarding, and the registered redirect made it one cycle worse
 * Load data forwarded from MEM (no load-use bubble; see the `fwd-mem` column in [Cycle counts](#cycle-counts))
-* Branch prediction or earlier branch resolution (the 2-cycle redirect penalty is the largest cost left with forwarding)
 * Instruction/data cache
 * CSR support
 * More complete RV32I compliance testing

@@ -21,7 +21,8 @@ a sweep is to find where the hardware starts failing, and the static Fmax is
 printed next to it. Beyond the static Fmax the design is out of spec; it may
 still pass on your board at room temperature.
 
-Outputs (git-ignored): syn/out/board/<design>/suite-<MHz>MHz/
+Outputs (git-ignored): syn/out/board/<design>/suite-<MHz>MHz/ (placer seed 1)
+or suite-s<seed>-<MHz>MHz/ (--seed N, N > 1)
     icebreaker.bin  bitstream     manifest.json  case table summary, PLL, Fmax
     programs.mem, expected.mem    the ROM images (programs; cycles+signature per case)
     netlist.json, nextpnr-1.log, report-1.json, yosys.log
@@ -246,7 +247,9 @@ def top_params(design: str, suite: dict, pll: dict, fault_case: int = -1) -> dic
 
 def build(design: str, mhz: float = OSC_MHZ, seed: int = 1) -> dict:
     pll = pll_config(mhz)
-    out = REPO / "syn" / "out" / "board" / design / f"suite-{pll['mhz']:.3f}MHz"
+    # seed 1 keeps the plain name; other placer seeds get their own build
+    tag = "" if seed == 1 else f"s{seed}-"
+    out = REPO / "syn" / "out" / "board" / design / f"suite-{tag}{pll['mhz']:.3f}MHz"
     suite = write_suite(design, out)
 
     verilog = out / "icebreaker_top.v"
@@ -267,7 +270,9 @@ def build(design: str, mhz: float = OSC_MHZ, seed: int = 1) -> dict:
     fmax = pnr.fmax_of(rep, None)
     bin_path = pnr.pack(Path(rep["asc"]), out / "icebreaker.bin")
     manifest = {
-        "design": design, "program": "suite", "clock_mhz": pll["mhz"], "pll": pll,
+        "design": design, "program": "suite", "clock_mhz": pll["mhz"], "pll": pll, "seed": seed,
+        "commit": subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                                 capture_output=True, text=True).stdout.strip(),
         "programs": [n for n, _ in suite_programs()], "lfsr_seed": f"{LFSR_SEED:08X}",
         "n_cases": suite["n_cases"], "max_cycles": suite["max_cycles"], "mean_cycles": suite["mean_cycles"],
         "mean_run_clocks": suite["mean_run_clocks"], "distinct_signatures": suite["distinct_signatures"],

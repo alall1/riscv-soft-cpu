@@ -4,6 +4,7 @@
     python3 syn/board_sweep.py                              # all cores, every built clock, 60 s each
     python3 syn/board_sweep.py pipelined --seconds 120
     python3 syn/board_sweep.py --soak 900                   # also soak the highest passing clock
+    python3 syn/board_sweep.py pipelined --seed 2           # the builds of placer seed 2
 
 For each core it flashes the bitstreams in syn/out/board/<core>/suite-*MHz/
 from the lowest clock up (build them with syn/board.py), runs
@@ -29,8 +30,9 @@ VERDICT = re.compile(r"verdict: (\w+): (\d+) runs, (\d+) failed, (\d+) garbled l
 CLOCK = re.compile(r"clock\s+([\d.]+) MHz")
 
 
-def builds(design: str, program: str) -> list[Path]:
-    dirs = [d for d in (BOARD_OUT / design).glob(f"{program}-*MHz") if (d / "icebreaker.bin").exists()]
+def builds(design: str, program: str, seed: int = 1) -> list[Path]:
+    dirs = [d for d in (BOARD_OUT / design).glob(f"{program}-*MHz") if (d / "icebreaker.bin").exists()
+            and json.loads((d / "manifest.json").read_text()).get("seed", 1) == seed]
     return sorted(dirs, key=lambda d: json.loads((d / "manifest.json").read_text())["clock_mhz"])
 
 
@@ -45,6 +47,7 @@ def test(build: Path, seconds: float) -> dict:
     clocks = CLOCK.findall(out)
     res = {"design": man["design"], "program": man["program"], "clock_mhz": man["clock_mhz"],
            "static_fmax_mhz": man["static_fmax_mhz"], "seconds": seconds,
+           "seed": man.get("seed", 1), "commit": man.get("commit"),
            "measured_clock_mhz": float(clocks[-1]) if clocks else None}
     if v:
         status, runs, fails, garbled, first = v.groups()
@@ -69,6 +72,7 @@ def main() -> int:
     ap.add_argument("--min-mhz", type=float, nargs="+", default=[0],
                     help="start at this clock (one value, or one per design)")
     ap.add_argument("--soak", type=float, default=0, help="seconds to re-run the highest passing clock")
+    ap.add_argument("--seed", type=int, default=1, help="use the builds of this placer seed (syn/board.py --seed)")
     args = ap.parse_args()
 
     summary = {}
@@ -77,7 +81,7 @@ def main() -> int:
     for d, lo in zip(designs, mins):
         print(f"{d}:", flush=True)
         best, first_fail = None, None
-        for b in builds(d, args.program):
+        for b in builds(d, args.program, args.seed):
             if json.loads((b / "manifest.json").read_text())["clock_mhz"] < lo:
                 continue
             r = test(b, args.seconds)
