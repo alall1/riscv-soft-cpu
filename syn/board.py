@@ -256,7 +256,7 @@ def build(design: str, mhz: float = OSC_MHZ, seed: int = 1) -> dict:
     params = top_params(design, suite, pll)
     script = "; ".join([
         f"read_verilog -defer {verilog}",
-        *(f"chparam -set {k} {v} icebreaker_top" for k, v in params.items()),
+        "chparam " + " ".join(f"-set {k} {v}" for k, v in params.items()) + " icebreaker_top",  # one call: each chparam re-elaborates
         "synth_ice40 -top icebreaker_top",
         f"tee -q -o {out / 'stat.txt'} stat",
         f"write_json {out / 'netlist.json'}",

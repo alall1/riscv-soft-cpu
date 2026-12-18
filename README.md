@@ -862,47 +862,70 @@ Estimated runtime = measured cycles / median `cpu_top` Fmax, in µs (cycles in b
 
 ### Running on the iCEBreaker
 
-`rtl/board/icebreaker_top.sv` puts one core and its BRAM memories on the board and runs one program over and over. Each run holds the core in reset for 4 cycles, then counts clock edges until `ebreak` (the same count the simulation makes) and folds every store into a 32-bit signature. A run passes when both match the values computed from the reference model and built into the bitstream, so a core that computes a wrong value, takes a wrong path or hangs at that clock is caught. The clock comes from the iCE40 PLL, so the same design can be built at many frequencies. `tb/fpga/test_icebreaker_top.py` simulates the top and checks that it reports PASS (part of the pytest suite).
+`rtl/board/icebreaker_top.sv` puts one core and its BRAM memories on the board and runs a table of test cases over and over, checking every run on the board. The clock comes from the iCE40 PLL, so the same design can be built at many frequencies.
+
+**The test.** The table has 1024 cases, built by `syn/board.py`. Case *k* runs one of 8 programs (*k* mod 8) on a data RAM that the board refills with 64 fresh pseudo-random words (xorshift32) before every run, while the core is held in reset:
+
+* four data-driven kernels, `tests/asm/board_*.s`: a multiply-by-repeated-addition table with data-dependent loop counts (`board_mac`), a threshold filter and checksum through a `jal`/`jalr` subroutine (`board_filter`), an in-place insertion sort of 16 signed words (`board_sort`), and sub-word loads and stores with every ALU operation and data-dependent shift amounts (`board_bytes`);
+* four random hazard-dense programs from `tb/progen.py`, behind a prologue that loads their registers from the random data.
+
+So every run computes on new operands (random operands exercise the adder's long carry chains and every shift distance, which fixed data never does), takes its own path through the branches and loops, and does not depend on anything an earlier run left behind: `syn/board.py` runs every case on the reference model twice, with zero and with random initial registers, and refuses to build if the results differ. Each run counts clock edges until `ebreak` (the same count the simulation makes) and folds every store into a 32-bit signature; it passes when both equal that case's entry in a ROM of expected values (16-bit cycles, 32-bit signature) computed from the reference model. All 1024 signatures are distinct. After case 1023 the table starts over, so a soak repeats the 1024 cases; it does not keep finding new data.
+
+`tb/fpga/test_icebreaker_top.py` simulates the top with a 16-case table: every run must pass through the table and past its wrap, and a build with a fault injected (`FAULT_CASE`: bit 0 of every store flipped in one case) must report exactly that case's runs as failed. Both are part of the pytest suite, with `test_board_suite_table` for the full table.
 
 ```bash
 .venv/bin/python syn/board.py pipelined --mhz 12 24 36            # one bitstream per clock
 .venv/bin/python syn/board.py --all --mhz 12 16.5 20.25 24 27.75 31.5 36 42 48
-openFPGALoader -b ice40_generic syn/out/board/pipelined/fwd_loop_test-24.000MHz/icebreaker.bin
-python3 syn/board_monitor.py --manifest syn/out/board/pipelined/fwd_loop_test-24.000MHz/manifest.json
+openFPGALoader -b ice40_generic syn/out/board/pipelined/suite-24.000MHz/icebreaker.bin
+python3 syn/board_monitor.py --manifest syn/out/board/pipelined/suite-24.000MHz/manifest.json
+python3 syn/board_sweep.py --seconds 120 --soak 600               # flash and test every built clock, low to high
+.venv/bin/python syn/board_paired.py pipelined-fwd 27.75          # same placement, new test vs. old test
 ```
 
-The default program is `fwd_loop_test` (`--program` picks another; it must write data memory before reading it, because memory is not cleared between runs). Each build directory has `icebreaker.bin` and a `manifest.json` with the clock, PLL settings, static Fmax and expected values. Bitstreams are built whatever their timing: above the static Fmax they are out of spec on purpose, so the sweep can find where the hardware fails. Board utilization: single-cycle 92% of the logic cells, pipelined 45%, pipelined + fwd 48% (the checker and UART add about 770 cells).
+Each build directory has `icebreaker.bin`, the ROM images (`programs.mem`, `expected.mem`) and a `manifest.json` with the clock, PLL settings, static Fmax and the case table's cycle statistics. Bitstreams are built whatever their timing: above the static Fmax they are out of spec on purpose, so the sweep can find where the hardware fails. Board utilization: single-cycle 98% of the logic cells (5100-5180 of 5280: it barely fits), pipelined 50%, pipelined + fwd 53%; 17 / 21 / 21 of the 30 block RAMs (the expected-value ROM is 12 of them).
 
 **What you should see** after flashing a 12 MHz build:
 
 * `LED1` on the snap-off board blinks about once a second (the clock runs). `LED2` toggles every 65,536 runs, every few seconds.
 * The green LED (`LEDG_N`) is on and the red one off: at least one run, no failures. `LED3` (cycle count right) and `LED4` (signature right) are on; `LED5` (a run timed out) is off.
 * On the second FTDI channel (`/dev/cu.usbserial-…1`, 115200 8N1), twice a second:
-  `runs=0000A1B2 fails=00000000 cyc=000004CB/000004CB sig=70632823/70632823 PASS`
-  (hex; cycles and signature as last run / expected). Expected cycles for `fwd_loop_test`: single-cycle `2EA` (746), pipelined `4CB` (1227), pipelined + fwd `439` (1081); the signature is `70632823` on all three.
-* The user button (`BTN_N`) clears the counters.
+  `runs=0000A2A8 fails=00000000 case=02A7 cyc=0057/0057 sig=0073AC6A/0073AC6A bad=FFFF PASS`
+  (hex; this is case 679 on the pipelined core). `case` is the last run's case; `cyc` and `sig` are measured / expected, of the first failing run once there is one (frozen from then on), else of the last run; `bad` is the first failing case (`FFFF`: none). `board_monitor.py` names the failing case's program.
+* The user button (`BTN_N`) clears the counters and the recorded failure.
 
 **What to measure and how:**
 
-1. **Cycles to completion.** The `cyc` field. It must equal the simulation's count exactly (it is the same count, and the expected value in the line comes from the timing model). A mismatch at a clock where the run otherwise passes means the board and the simulation disagree, which is a bug, not a timing failure.
-2. **The real clock.** `board_monitor.py` measures runs per second on the host; since a run takes `cycles + 21` clocks, that gives the frequency the board actually ran at, a check that the PLL made what the build asked for. Let it run a minute; the estimate tightens with time.
-3. **The highest clock that passes.** Flash the sweep from low to high for each core and watch each for at least a few minutes (millions of runs): `python3 syn/board_monitor.py --seconds 300 --manifest …`. The highest clock with zero failures is that board's Fmax at room temperature. Expect it to be above nextpnr's static Fmax, which assumes worst-case silicon, voltage and temperature; how far above is what you are measuring. Failure looks like the red LED, `fails` counting up, `LED3`/`LED4` going out, or `LED5` (a hang). If the UART output itself turns to garbage, the checker logic is failing too and that build tells you nothing beyond "too fast".
-4. **Runtime.** Hardware runtime = cycles / highest passing clock. Compare the three cores with that, and against the static estimate in [Place and route](#place-and-route-icebreaker-ice40up5k-sg48). The ranking can change only if one core has more margin over its static Fmax than another.
+1. **The real clock.** `board_monitor.py --manifest …` measures runs per second on the host; a run takes the program's cycles plus 81 (64 to load the data, 1 ending edge, a 16-cycle gap), and the manifest has the mean over the table, so that gives the frequency the board actually ran at, a check on the PLL.
+2. **The highest clock that passes.** Flash the sweep from low to high for each core and watch each for at least a couple of minutes (millions of runs, thousands of passes through the table); `syn/board_sweep.py` does this and soaks the highest passing clock. Failure looks like the red LED, `fails` counting up, `LED3`/`LED4` going out, or `LED5` (a hang). If the UART output itself turns to garbage, the checker logic is failing too and that build tells you nothing beyond "too fast".
+3. **Placement luck.** Every bitstream is placed and routed on its own, and placements differ: nextpnr's static Fmax moves 5-10% between builds of the same design, and on the board the edge moves with it, so a single sweep is not monotonic (see below). `syn/board_paired.py` places one design once and writes two ROM sets into it (`suite`: this test; `control`: `fwd_loop_test` in every slot, which is the old single-program test), so the two bitstreams differ only in block RAM contents. Use it to tell a weak test from a lucky placement.
+4. **Runtime.** Hardware runtime = cycles / highest passing clock. Below it is given as the mean over the 1024 cases, and for `fwd_loop_test` to compare with the static estimate in [Place and route](#place-and-route-icebreaker-ice40up5k-sg48).
 
-**Measured on one iCEBreaker v1.1b** (room temperature, `fwd_loop_test`, `python3 syn/board_sweep.py`; PLL steps of 0.75 MHz near the edge, 2 minutes per clock, then 10 minutes at the highest passing clock). Every passing run matched the simulation's cycle count and store signature exactly.
+**Measured on one iCEBreaker v1.1b** (room temperature; `syn/board_sweep.py`, PLL steps of 0.75 MHz near the edge, 2 minutes per clock, then 10 minutes at the highest passing clock; extra 2-minute probes and paired builds after that). Every passing run matched the simulation's cycle count and store signature exactly.
 
-| Core | Highest pass | First fail | Soak at highest pass | Hardware runtime | Static Fmax (runtime) | Hardware / static |
-|---|---:|---:|---|---:|---:|---:|
-| Single-cycle | 19.50 MHz | 20.25 MHz (1 run) | 0 fails in 15.3M runs | **38.3 µs** | 13.7 MHz (54.3 µs) | 1.42x |
-| Pipelined | 27.75 MHz | 28.50 MHz (every run) | 0 fails in 13.4M runs | 44.2 µs | 19.2 MHz (63.9 µs) | 1.45x |
-| Pipelined + fwd | 27.75 MHz | 28.50 MHz (every run) | 0 fails in 15.1M runs | 39.0 µs | 17.1 MHz (63.1 µs) | 1.62x |
+| Core | Highest pass (soak) | Failed at | Old test passed | Mean case runtime | `fwd_loop_test` runtime | Static Fmax |
+|---|---:|---|---:|---:|---:|---:|
+| Single-cycle | 18.00 MHz (0 fails / 31.2M runs) | 18.75 (1.1% of runs), 19.5 (8%; 15% in a second placement), 20.25 (1 run in 7.1M) | 19.50 MHz | 14.8 µs (266 cycles) | **41.4 µs** | 12.5-13.7 MHz |
+| Pipelined | 27.75 MHz (0 fails / 34.3M runs) | 27.0 in one placement (24% of runs); another 27.0 placement and two 27.75 placements passed | 27.75 MHz | 14.6 µs (406 cycles) | 44.2 µs | 18.4-19.8 MHz |
+| Pipelined + fwd | 24.00 MHz (0 fails / 34.5M runs) | 24.0 in one placement (2.7%; another placement passed), 27.75 (6-13%, two placements) | 27.75 MHz | **14.1 µs** (338 cycles) | 45.0 µs | 15.6-17.2 MHz |
 
-* On hardware the single-cycle and forwarding cores are tied: 38.3 vs 39.0 µs is a 1.8% gap, smaller than the clock step at the edge (3-4%) and than the spread between placements (each bitstream is placed separately, and nextpnr's own estimate moves about ±3% between seeds). The static estimate put single-cycle 14% ahead. The stalling pipelined core is last either way, 15% behind.
-* Forwarding has more margin over its static estimate than the others (1.62x vs 1.42-1.45x). That is a property of these placements and of this program's data, not a law: the static number is the worst case over all data, and the forwarding path the static analysis flags may simply not be exercised by `fwd_loop_test`.
-* **This test checks one data pattern.** Memory and registers are not cleared between runs, so after the first run every run repeats the same inputs. Single-cycle at 20.25 MHz failed only its first run after power-up (the only run that starts from power-up register and memory values), then passed 2.4M runs; it is counted as a failure. A pass here means "this program at this clock", not "the core at this clock". Varying the data per run (for example seeding the program from a run counter) would make it a much stronger test.
-* At 28.5 MHz the pipelined builds fail every run with the right cycle count but the wrong store signature: control flow survives, a data path (store data or ALU result) does not.
+Same placement, only the ROMs swapped (`syn/board_paired.py`, 2 minutes each):
 
-, with no guard band; do not quote it as a spec. `openFPGALoader -b ice40_generic` writes the SPI flash, so the last build flashed starts again at power-up. Use `-b ice40_generic`: on this board and openFPGALoader version `-b icebreaker` did not program it.
+| Build | Old test (`fwd_loop_test` only) | New test |
+|---|---|---|
+| Single-cycle @ 19.5 MHz | PASS, 2.9M runs | **FAIL**, 15% of runs (first: `board_mac`, signature wrong) |
+| Pipelined + fwd @ 27.75 MHz | PASS, 2.9M runs | **FAIL**, 6% of runs (first: `progen_1018`, 70 cycles instead of 71, signature right) |
+| Pipelined + fwd @ 24.0 MHz | PASS, 2.5M runs | PASS, 7.0M runs |
+| Pipelined @ 27.0 MHz | PASS, 2.5M runs | PASS, 6.7M runs |
+| Pipelined @ 27.75 MHz | PASS, 2.6M runs | PASS, 6.9M runs |
+
+* **The old test overstated two of the three cores.** On the same placement, the single-cycle core at 19.5 MHz and the forwarding core at 27.75 MHz pass the old test and fail 15% and 6% of the new test's runs. The old numbers for those two (19.5 and 27.75 MHz) were not real: they were "fwd_loop_test's data at this clock", and that data misses the slow paths. For the forwarding core the first failures are in the random hazard-dense programs and come out a cycle or more short with the right stores, so the failing path is most likely in the stall/forwarding control (a load-use stall missed or added), which a loop with one fixed dependency pattern never reaches. For single-cycle they are in `board_mac`, whose random 12-bit addends make the adder's carry chain long.
+* **The stalling pipelined core's edge did not move** (it passes both tests at 27.0 and 27.75 when placed well); its sweep stopped early only because the 27.0 build was a bad placement.
+* **Placement matters about as much as the test.** Builds of one core at one clock range ±5% in static Fmax and, on the board, from 0 to 24% failed runs. One sweep with one placement per clock gives a lower bound with noise of a clock step or two, not a crisp Fmax. To compare cores properly, place several seeds per clock and take the best that soaks clean.
+* **Ranking.** On the mixed suite the three cores are within 5% of each other on mean case runtime (forwarding 14.1, pipelined 14.6, single-cycle 14.8 µs), which is inside the placement noise: call it a tie. On `fwd_loop_test` alone the single-cycle core is still fastest (41.4 vs 44.2 and 45.0 µs). The forwarding core lost the most clock (27.75 to 24.0 MHz): part of its large margin over the static estimate under the old test came from the old test not reaching its slow paths. Hardware over static, per passing build, is now 1.54x for forwarding (24.0 vs 15.6), 1.45x pipelined (27.75 vs 19.1) and 1.33x single-cycle (18.0 vs 13.5).
+* The 10-minute soaks at the highest passing clocks ran on these placements: single-cycle 18.0 (sweep build), pipelined 27.75 (sweep build), forwarding 24.0 (the paired build's suite bitstream; the sweep's own 24.0 build failed). The sweep also soaked pipelined 26.25 (0 / 32.4M) and forwarding 23.25 (0 / 33.4M).
+* **What this still does not cover.** 1024 cases repeat; there is no data the table did not contain, no temperature or voltage variation, one board. It is a room-temperature, this-board result with no guard band; do not quote it as a spec.
+
+`openFPGALoader -b ice40_generic` writes the SPI flash, so the last build flashed starts again at power-up. Use `-b ice40_generic`: on this board and openFPGALoader version `-b icebreaker` did not program it.
 
 ---
 
